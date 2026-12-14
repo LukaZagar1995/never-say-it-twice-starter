@@ -1,22 +1,24 @@
 // The capture hooks' logic (design D3, D12). The shell fast paths in hooks/ call these only when there is
 // something to do. Both fail open: any error means "do nothing", never a broken or slower session.
 import fs from 'node:fs';
-import os from 'node:os';
-import { spawnSync } from 'node:child_process';
 import { projectRoot } from './git.mjs';
 import { loadLedger, activeRules } from './ledger.mjs';
 import { maskSensitive } from './redact.mjs';
-import { candidateSentences, extractionRequest, parseModelOutput, cleanDrafts, EXTRACTION_SYSTEM_PROMPT } from './capture.mjs';
+import { candidateSentences, extractionRequest, parseModelOutput, cleanDrafts } from './capture.mjs';
+import { NESTED_ENV, callModel, claudeArgs } from './model.mjs';
+import { testingPromptReport } from './checkpoint.mjs';
 import { markTurn, takeTurn, loadPending, addPending, markOffered, rewakeMessage, pendingContext } from './pending.mjs';
 
-/** Set on the nested `claude -p`, so its own hooks (ours included, if installed) exit at once: no recursion. */
-export const NESTED_ENV = 'NSIT_NESTED';
+export { NESTED_ENV, callModel, claudeArgs };
 
 const rootFor = (input, env) => projectRoot(input.cwd || env.CLAUDE_PROJECT_DIR || process.cwd());
 
 /**
  * UserPromptSubmit. Marks the turn when the prompt holds a rule-like, non-temporary sentence. Returns the text
- * to add as context: empty, except once per session when a batch is waiting that this session wasn't offered.
+ * to add as context: empty, except
+ *   - once per session when a batch is waiting that this session wasn't offered;
+ *   - when the user is about to test ("test it", "the feature is done") and the uncommitted changes break a
+ *     checkable rule (design D10, D10b): a short report, never a block.
  */
 export function onPrompt(input, env = process.env) {
   if (env[NESTED_ENV]) return '';
@@ -26,10 +28,23 @@ export function onPrompt(input, env = process.env) {
   const candidates = candidateSentences(input.prompt);
   if (candidates.length) markTurn(dir, input.session_id, { root, prompt: input.prompt, candidates });
 
+  const out = [];
+  try {
+    const report = testingPromptReport(input, { root, dir });
+    if (report) out.push(report);
+  } catch {
+    /* fail open */
+  }
+  // Offered once per session. Violations are left for the next session (or the next capture) rather than
+  // interrupting the session that just recorded them: Claude already told the user when it was blocked.
   const pending = loadPending(dir, root);
-  if (!pending.drafts.length || pending.offered[input.session_id]) return '';
-  markOffered(dir, root, input.session_id);
-  return pendingContext(pending.drafts);
+  const sid = String(input.session_id).replace(/[^A-Za-z0-9_-]/g, '');
+  const offerViolations = pending.violations.some((v) => v.sessionId !== sid);
+  if ((pending.drafts.length || offerViolations) && !pending.offered[input.session_id]) {
+    markOffered(dir, root, input.session_id);
+    out.push(pendingContext(pending.drafts, pending.violations));
+  }
+  return out.join('\n\n');
 }
 
 /** The last few user and assistant text messages from the transcript. Best effort: its format is internal. */
@@ -57,40 +72,6 @@ export function recentMessages(transcriptPath, { maxBytes = 200_000, count = 6 }
     return out.slice(-count);
   } catch {
     return [];
-  }
-}
-
-/** Arguments for the one cheap, tool-less, settings-less headless call. */
-export function claudeArgs(env = process.env) {
-  return [
-    '-p',
-    '--model', env.NSIT_CAPTURE_MODEL || 'haiku',
-    '--system-prompt', EXTRACTION_SYSTEM_PROMPT,
-    '--tools', '',
-    '--setting-sources', '',
-    '--strict-mcp-config',
-    '--no-session-persistence',
-    '--max-turns', '1',
-    '--output-format', 'json',
-  ];
-}
-
-/** Runs the extraction model. Returns its answer text, or null when `claude` is missing or the call fails. */
-export function callModel(request, env = process.env) {
-  const r = spawnSync(env.NSIT_CLAUDE_BIN || 'claude', claudeArgs(env), {
-    input: request,
-    encoding: 'utf8',
-    cwd: os.tmpdir(), // not the project: its CLAUDE.md isn't needed, the rules are in the request
-    env: { ...env, [NESTED_ENV]: '1' },
-    timeout: 90_000,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  if (r.error || r.status !== 0 || !r.stdout) return null;
-  try {
-    const out = JSON.parse(r.stdout);
-    return out.is_error ? null : String(out.result || '');
-  } catch {
-    return r.stdout;
   }
 }
 
@@ -128,7 +109,7 @@ export function onStop(input, env = process.env, { model = callModel, now = new 
   if (!drafts.length) return { code: 0 };
   const added = addPending(dir, root, drafts, { sessionId: input.session_id, now });
   markOffered(dir, root, input.session_id, now);
-  return { code: 2, message: rewakeMessage(added) };
+  return { code: 2, message: rewakeMessage(added, loadPending(dir, root, { now }).violations) };
 }
 
 /** Reads the hook's JSON input from stdin. */

@@ -1,8 +1,22 @@
 {
-  "description": "never-say-it-twice: notice rules said in passing and offer them for approval.",
+  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, and check them at commit, push, PR and local testing.",
   "hooks": {
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/prompt.sh\"", "timeout": 10 }] }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/pretool.sh\" bash", "timeout": 90 }]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/pretool.sh\" edit", "timeout": 10 }]
+      },
+      {
+        "matcher": "mcp__.*([Ss]imulator|[Bb]rowser|[Pp]review|[Cc]hrome|[Pp]laywright|[Pp]uppeteer).*",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/pretool.sh\" tool", "timeout": 20 }]
+      }
     ],
     "Stop": [
       {

@@ -1,7 +1,10 @@
 // Local, never-committed state for capture (design D2, D12), kept in the plugin's data folder:
 //   turns/<session>.json     a turn whose prompt looked rule-like; the Stop hook takes it and deletes it.
-//   pending/<project>.json   drafts waiting for Approve / Review / Don't do anything. Never written into the
-//                            project: until approved they apply to the current session only.
+//   pending/<project>.json   the approval batch: drafts and recorded rule violations waiting for Approve / Review /
+//                            Don't do anything. Never written into the project: until approved, drafts apply to the
+//                            current session only and violations count on this machine only.
+//   violations/<project>.json  violations the user chose not to write into the ledger. Still counted here, so a
+//                            rule broken once is still blocked at edit time (D9); never offered again.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -104,17 +107,19 @@ const pendingPath = (dir, root) => path.join(dir, 'pending', `${projectKey(root)
 
 export function loadPending(dir, root, { now = new Date() } = {}) {
   const data = (dir && readJson(pendingPath(dir, root))) || null;
-  const empty = { root, drafts: [], offered: {} };
+  const empty = { root, drafts: [], violations: [], offered: {} };
   if (!data || !Array.isArray(data.drafts)) return empty;
   const cutoff = now.getTime() - PENDING_MAX_AGE_DAYS * 86400e3;
+  // Drafts expire; violations don't: they are facts, and escalation depends on them.
   data.drafts = data.drafts.filter((d) => Date.parse(d.capturedAt || 0) >= cutoff);
+  data.violations = Array.isArray(data.violations) ? data.violations : [];
   data.offered = data.offered || {};
   return data;
 }
 
 export function savePending(dir, root, data) {
   const p = pendingPath(dir, root);
-  if (!data.drafts.length) {
+  if (!data.drafts.length && !(data.violations || []).length) {
     fs.rmSync(p, { force: true });
     return;
   }
@@ -141,10 +146,74 @@ export function removePending(dir, root, pids = []) {
   return removed;
 }
 
+// ---- Violations ------------------------------------------------------------------------------------------
+// Counted here the moment a checkpoint blocks (so escalation to edit time works at once), and written into the
+// committed ledger only when the user approves the batch. Checkpoints never touch the project's files.
+
+const localPath = (dir, root) => path.join(dir, 'violations', `${projectKey(root)}.json`);
+
+export function loadLocalViolations(dir, root) {
+  const data = (dir && readJson(localPath(dir, root))) || null;
+  return { violations: data && Array.isArray(data.violations) ? data.violations : [] };
+}
+
+/**
+ * Records violations ({ ruleId, date, checkpoint, where, key }) in the batch. The same key (rule, file, line
+ * text) in the same session is recorded once, however many checkpoints see it. Returns the entries added.
+ */
+export function addViolations(dir, root, entries, { sessionId, now = new Date() } = {}) {
+  if (!dir || !entries.length) return [];
+  const sid = safeId(sessionId);
+  const data = loadPending(dir, root, { now });
+  const seen = new Set([...data.violations, ...loadLocalViolations(dir, root).violations].map((v) => `${v.sessionId}:${v.key}`));
+  let n = data.violations.reduce((m, v) => Math.max(m, Number(String(v.vid).slice(1)) || 0), 0);
+  const added = [];
+  for (const e of entries) {
+    if (seen.has(`${sid}:${e.key}`)) continue;
+    seen.add(`${sid}:${e.key}`);
+    added.push({ vid: `v${++n}`, ...e, sessionId: sid, at: now.toISOString() });
+  }
+  if (!added.length) return [];
+  data.violations.push(...added);
+  savePending(dir, root, data);
+  return added;
+}
+
+/** Violations per rule id not yet in the ledger: waiting in the batch, or kept on this machine. */
+export function localViolationCounts(dir, root) {
+  const counts = new Map();
+  if (!dir) return counts;
+  for (const v of [...loadPending(dir, root).violations, ...loadLocalViolations(dir, root).violations]) {
+    counts.set(v.ruleId, (counts.get(v.ruleId) || 0) + 1);
+  }
+  return counts;
+}
+
+/** Takes the violations with these ids (all when none given) out of the batch. Returns them. */
+export function removeViolations(dir, root, vids = []) {
+  const data = loadPending(dir, root);
+  const pick = (v) => !vids.length || vids.includes(v.vid);
+  const removed = data.violations.filter(pick);
+  data.violations = data.violations.filter((v) => !pick(v));
+  savePending(dir, root, data);
+  return removed;
+}
+
+/** Don't do anything, for violations: out of the batch, never offered again, still counted on this machine. */
+export function keepViolationsLocal(dir, root, vids = []) {
+  const removed = removeViolations(dir, root, vids);
+  if (removed.length) {
+    const local = loadLocalViolations(dir, root);
+    local.violations.push(...removed.map(({ vid, ...v }) => v));
+    writeJson(localPath(dir, root), { violations: local.violations.slice(-1000) });
+  }
+  return removed;
+}
+
 /** Records that the batch was put in front of this session, so it is offered at most once per session. */
 export function markOffered(dir, root, sessionId, now = new Date()) {
   const data = loadPending(dir, root);
-  if (!data.drafts.length) return;
+  if (!data.drafts.length && !data.violations.length) return;
   data.offered[safeId(sessionId)] = now.toISOString();
   savePending(dir, root, data);
 }
@@ -154,24 +223,54 @@ export function markOffered(dir, root, sessionId, now = new Date()) {
 
 const draftLine = (d) => `- ${d.text}${d.scope.paths.length ? ` (in ${d.scope.paths.join(', ')})` : ''} [${d.pid}]`;
 
+/** One line per rule: how often it was broken, where, and the batch ids. */
+function violationLines(violations) {
+  const byRule = new Map();
+  for (const v of violations) {
+    if (!byRule.has(v.ruleId)) byRule.set(v.ruleId, []);
+    byRule.get(v.ruleId).push(v);
+  }
+  return [...byRule.entries()].map(([id, vs]) => {
+    const where = vs.slice(0, 2).map((v) => `${v.checkpoint} ${v.where}`).join(', ') + (vs.length > 2 ? ', …' : '');
+    return `- rule ${id} broken ${vs.length}× (${where}) [${vs.map((v) => v.vid).join(' ')}]`;
+  });
+}
+
 const HOW_TO_OFFER =
   "Offer once: Approve / Review / Don't do anything (AskUserQuestion, else in text). " +
   'Approve: `nsit pending approve`. Don\'t: `nsit pending discard`. Review: approve-rules skill.';
 
+function batchLines(drafts, violations, draftsHeader) {
+  const lines = [];
+  if (drafts.length) lines.push(draftsHeader, ...drafts.map(draftLine));
+  if (violations.length) {
+    lines.push("Rule violations recorded on this machine. Approve writes them into the ledger history; Don't keeps them on this machine only, still counted:", ...violationLines(violations));
+  }
+  return lines;
+}
+
 /** stderr of the Stop hook when it wakes Claude right after capture (design D12). */
-export function rewakeMessage(drafts) {
+export function rewakeMessage(drafts, violations = []) {
   return [
-    `never-say-it-twice noted ${drafts.length} rule(s) the user stated. Not saved; follow them this session only until approved:`,
-    ...drafts.map(draftLine),
+    ...batchLines(
+      drafts,
+      violations,
+      `never-say-it-twice noted ${drafts.length} rule(s) the user stated. Not saved; follow them this session only until approved:`
+    ),
     HOW_TO_OFFER,
   ].join('\n');
 }
 
 /** UserPromptSubmit context when a batch is waiting that this session hasn't been offered yet. */
-export function pendingContext(drafts) {
+export function pendingContext(drafts, violations = []) {
+  const head = drafts.length ? [] : ['never-say-it-twice: a batch awaits approval.'];
   return [
-    `never-say-it-twice: ${drafts.length} captured rule(s) await approval. Not saved; follow them this session only:`,
-    ...drafts.map(draftLine),
+    ...head,
+    ...batchLines(
+      drafts,
+      violations,
+      `never-say-it-twice: ${drafts.length} captured rule(s) await approval. Not saved; follow them this session only:`
+    ),
     `After answering the user. ${HOW_TO_OFFER}`,
   ].join('\n');
 }

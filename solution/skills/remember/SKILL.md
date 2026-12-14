@@ -28,6 +28,10 @@ Work out each field from the user's words and the conversation:
   - `{"kind":"branch-merged","branch":"<name>"}`: "until the redesign is merged".
   - `{"kind":"path-exists","path":"<path>"}` or `{"kind":"path-gone","path":"<path>"}`.
   - `{"kind":"dependency","package":"<name>","condition":"present|absent|>=<version>"}`.
+- **check:** a check a script can run at commit, push and test time, or `null`. Add one only when a short JavaScript regex catches exactly what the rule forbids, with no false alarms:
+  - `{"kind":"forbid-pattern","pattern":"console\\.log\\("}`: must not appear in *added* lines of files in the rule's scope. Example rule: "Use the logger in src/, never console.log".
+  - `{"kind":"forbid-command","pattern":"(^|[;&|]\\s*)npm\\s"}`: a Bash command must not match it. Example rule: "Use pnpm, never npm".
+  - Add `"flags":"i"` to ignore case. Leave `check` out (`null`) for rules about design, naming or approach: those are "prose rules", reviewed by a model at push / PR time.
 - **replaces:** ids of existing rules this one updates, overlaps or contradicts. Two rules that disagree must never both stay. Merge an overlapping rule's content into the new text, then list its id here.
 
 Never put secrets, keys, passwords, names, email addresses or other personal data in any field. The tool refuses them anyway (exit code 2). If it refuses, rephrase without them.
@@ -50,7 +54,7 @@ Pipe the JSON on stdin with a quoted heredoc, so quotes in the text are safe:
 
 ```bash
 nsit add <<'JSON'
-{"text": "...", "why": "...", "scope": {"paths": []}, "strength": "remind", "expiry": null, "replaces": []}
+{"text": "...", "why": "...", "scope": {"paths": []}, "strength": "remind", "expiry": null, "check": null, "replaces": []}
 JSON
 ```
 

@@ -9,6 +9,12 @@ export const LEDGER_REL = '.claude/never-say-it-twice/ledger.json';
 export const ROLES = ['user', 'claude', 'failed-command', 'review'];
 export const STRENGTHS = ['remind', 'block'];
 export const EXPIRY_KINDS = ['revisit', 'branch-merged', 'path-exists', 'path-gone', 'dependency'];
+// Checks a script can run (design D5, D9). A rule with no check is a "prose rule": only the model review at
+// push / PR time (D11) looks at it. Add a kind here and in lib/checks.mjs to extend the set.
+//   forbid-pattern: a regex that must not appear in added lines of files in the rule's scope.
+//   forbid-command: a regex a Bash command must not match.
+export const CHECK_KINDS = ['forbid-pattern', 'forbid-command'];
+export const CHECK_FLAGS = /^i?$/;
 
 export function ledgerPath(root) {
   return path.join(root, LEDGER_REL);
@@ -69,8 +75,34 @@ function validateExpiry(expiry) {
   return { ...expiry };
 }
 
+/** Validates a rule's optional `check`. Returns the clean check, or null for a prose rule. Throws when invalid. */
+export function validateCheck(check) {
+  if (check == null) return null;
+  if (typeof check !== 'object' || !CHECK_KINDS.includes(check.kind)) {
+    throw new Error(`Unknown check kind "${check && check.kind}". Use one of: ${CHECK_KINDS.join(', ')}`);
+  }
+  const pattern = String(check.pattern || '');
+  if (!pattern) throw new Error(`Check "${check.kind}" needs "pattern" (a regular expression)`);
+  if (pattern.length > 200) throw new Error('Keep a check pattern to 200 characters at most');
+  const flags = check.flags == null ? '' : String(check.flags);
+  if (!CHECK_FLAGS.test(flags)) throw new Error('Check flags may only be "i" (ignore case)');
+  try {
+    new RegExp(pattern, flags);
+  } catch (err) {
+    throw new Error(`Check pattern is not a valid regular expression: ${err.message}`);
+  }
+  if (new RegExp(pattern, flags).test('')) throw new Error('Check pattern matches everything; make it specific');
+  return { kind: check.kind, pattern, ...(flags ? { flags } : {}) };
+}
+
+/** Where a rule came from, in one line: role · date · branch@commit · ticket. */
+export function originLabel(o = {}) {
+  const where = [o.branch, o.commit && `@${o.commit}`].filter(Boolean).join('');
+  return [o.role, o.date, where, o.ticket].filter(Boolean).join(' · ');
+}
+
 /**
- * Adds a rule. `input`: { text, why?, scope?: { paths: [] }, strength?, expiry?, replaces?: [ids], role?, via? }.
+ * Adds a rule. `input`: { text, why?, scope?: { paths: [] }, strength?, expiry?, check?, replaces?: [ids], role?, via? }.
  * Rules listed in `replaces` are marked replaced, so two contradicting rules never stay active (design D19).
  * Returns the new rule. Throws on invalid or sensitive input; nothing is changed then.
  */
@@ -96,6 +128,7 @@ export function addRule(ledger, input, { now = new Date(), git = {} } = {}) {
     scope: { paths: normalisePaths(input.scope) },
     strength,
     expiry: validateExpiry(input.expiry),
+    check: validateCheck(input.check),
     origin: {
       role,
       via: input.via || 'remember',
