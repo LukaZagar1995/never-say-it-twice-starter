@@ -1,0 +1,137 @@
+// The ledger: the project's shared source of truth for rules (design D2). Committed with the project,
+// never loaded into Claude's context. Generated files (render.mjs) are what Claude actually reads.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { assertClean } from './redact.mjs';
+
+export const LEDGER_REL = '.claude/never-say-it-twice/ledger.json';
+export const ROLES = ['user', 'claude', 'failed-command', 'review'];
+export const STRENGTHS = ['remind', 'block'];
+export const EXPIRY_KINDS = ['revisit', 'branch-merged', 'path-exists', 'path-gone', 'dependency'];
+
+export function ledgerPath(root) {
+  return path.join(root, LEDGER_REL);
+}
+
+export function emptyLedger() {
+  return { version: 1, rules: [] };
+}
+
+export function loadLedger(root) {
+  const p = ledgerPath(root);
+  if (!fs.existsSync(p)) return emptyLedger();
+  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+  if (!data || !Array.isArray(data.rules)) throw new Error(`${LEDGER_REL} is not a valid ledger`);
+  return data;
+}
+
+/** Writes atomically (temp file + rename), so a parallel session never reads half a file. */
+export function saveLedger(root, ledger) {
+  assertClean(ledger);
+  const p = ledgerPath(root);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(ledger, null, 2) + '\n');
+  fs.renameSync(tmp, p);
+}
+
+function newId(ledger) {
+  const taken = new Set(ledger.rules.map((r) => r.id));
+  for (;;) {
+    const id = 'r' + crypto.randomBytes(3).toString('hex').slice(0, 4);
+    if (!taken.has(id)) return id;
+  }
+}
+
+const today = (now) => now.toISOString().slice(0, 10);
+
+function normalisePaths(scope) {
+  const paths = (scope && Array.isArray(scope.paths) ? scope.paths : [])
+    .map((p) => String(p).trim().replace(/^\.\//, ''))
+    .filter(Boolean);
+  for (const p of paths) {
+    if (p.startsWith('/') || p.includes('..')) throw new Error(`Scope path must be inside the project: ${p}`);
+  }
+  return [...new Set(paths)].sort();
+}
+
+function validateExpiry(expiry) {
+  if (expiry == null) return null;
+  if (!EXPIRY_KINDS.includes(expiry.kind)) {
+    throw new Error(`Unknown expiry kind "${expiry.kind}". Use one of: ${EXPIRY_KINDS.join(', ')}`);
+  }
+  const need = { revisit: 'date', 'branch-merged': 'branch', 'path-exists': 'path', 'path-gone': 'path', dependency: 'package' };
+  if (!expiry[need[expiry.kind]]) throw new Error(`Expiry "${expiry.kind}" needs "${need[expiry.kind]}"`);
+  if (expiry.kind === 'revisit' && !/^\d{4}-\d{2}-\d{2}$/.test(expiry.date)) {
+    throw new Error('A revisit date must look like YYYY-MM-DD');
+  }
+  return { ...expiry };
+}
+
+/**
+ * Adds a rule. `input`: { text, why?, scope?: { paths: [] }, strength?, expiry?, replaces?: [ids], role?, via? }.
+ * Rules listed in `replaces` are marked replaced, so two contradicting rules never stay active (design D19).
+ * Returns the new rule. Throws on invalid or sensitive input; nothing is changed then.
+ */
+export function addRule(ledger, input, { now = new Date(), git = {} } = {}) {
+  const text = String(input.text || '').trim().replace(/\s+/g, ' ');
+  if (!text) throw new Error('A rule needs text');
+  if (text.length > 300) throw new Error('Keep a rule to one short line (300 characters at most)');
+  const strength = input.strength || 'remind';
+  if (!STRENGTHS.includes(strength)) throw new Error(`Strength must be one of: ${STRENGTHS.join(', ')}`);
+  const role = input.role || 'user';
+  if (!ROLES.includes(role)) throw new Error(`Role must be one of: ${ROLES.join(', ')}`);
+  const replaces = Array.isArray(input.replaces) ? input.replaces : [];
+  for (const id of replaces) {
+    const old = ledger.rules.find((r) => r.id === id);
+    if (!old) throw new Error(`No rule ${id} to replace`);
+    if (old.status !== 'active') throw new Error(`Rule ${id} is already ${old.status}`);
+  }
+
+  const rule = {
+    id: newId(ledger),
+    text,
+    why: String(input.why || '').trim().replace(/\s+/g, ' '),
+    scope: { paths: normalisePaths(input.scope) },
+    strength,
+    expiry: validateExpiry(input.expiry),
+    origin: {
+      role,
+      via: input.via || 'remember',
+      date: today(now),
+      branch: git.branch || null,
+      commit: git.commit || null,
+      ticket: input.ticket || git.ticket || null,
+    },
+    status: 'active',
+    violations: 0,
+    history: [{ date: today(now), event: 'created' }],
+  };
+  assertClean(rule);
+
+  for (const id of replaces) {
+    const old = ledger.rules.find((r) => r.id === id);
+    old.status = 'replaced';
+    old.replacedBy = rule.id;
+    old.history.push({ date: today(now), event: `replaced by ${rule.id}` });
+    rule.history.push({ date: today(now), event: `replaces ${id}` });
+  }
+  ledger.rules.push(rule);
+  return rule;
+}
+
+/** Retires a rule. It stays in the ledger as history, and leaves the generated files. */
+export function forgetRule(ledger, id, { reason = '', now = new Date() } = {}) {
+  const rule = ledger.rules.find((r) => r.id === id);
+  if (!rule) throw new Error(`No rule ${id}`);
+  if (rule.status !== 'active') throw new Error(`Rule ${id} is already ${rule.status}`);
+  assertClean(reason);
+  rule.status = 'retired';
+  rule.history.push({ date: today(now), event: 'forgotten', ...(reason ? { reason } : {}) });
+  return rule;
+}
+
+export function activeRules(ledger) {
+  return ledger.rules.filter((r) => r.status === 'active');
+}
