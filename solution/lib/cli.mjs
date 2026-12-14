@@ -4,12 +4,16 @@
 //   nsit forget <id> [--reason "..."]             retire a rule (kept in the ledger as history)
 //   nsit render                                   regenerate CLAUDE.md's block and the scoped rule files
 //   nsit where                                    print the project folder and ledger path
+//   nsit pending list [--json]                    rules captured from the conversation, waiting for approval
+//   nsit pending approve [p1 p2 ...]              save them (all when no ids are given)
+//   nsit pending discard [p1 p2 ...]              drop them; nothing is written (all when no ids are given)
 // Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data.
 import fs from 'node:fs';
 import { projectRoot, gitInfo } from './git.mjs';
 import { loadLedger, saveLedger, addRule, forgetRule, activeRules, ledgerPath, LEDGER_REL } from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
+import { dataDir, loadPending, removePending } from './pending.mjs';
 
 const STALE_NOTE =
   'CLAUDE.md and .claude/rules/never-say-it-twice/ are regenerated and up to date; ' +
@@ -149,6 +153,89 @@ function cmdForget(root, positional, flags) {
   console.log(`   ${STALE_NOTE}`);
 }
 
+function cmdPending(root, positional, flags) {
+  const [sub = 'list', ...pids] = positional;
+  const dir = dataDir({ root });
+  const pending = dir ? loadPending(dir, root) : { drafts: [] };
+  const known = new Set(pending.drafts.map((d) => d.pid));
+  const unknown = pids.filter((p) => !known.has(p));
+  if (unknown.length) throw new Error(`No pending rule ${unknown.join(', ')}. See nsit pending list.`);
+  const chosen = pids.length ? pending.drafts.filter((d) => pids.includes(d.pid)) : pending.drafts;
+
+  if (sub === 'list') {
+    if (flags.json) {
+      console.log(JSON.stringify({ drafts: pending.drafts }, null, 2));
+      return;
+    }
+    if (!pending.drafts.length) {
+      console.log('No captured rules are waiting for approval.');
+      return;
+    }
+    const ledger = loadLedger(root);
+    console.log(`${pending.drafts.length} rule(s) captured from the conversation, not saved yet:`);
+    for (const d of pending.drafts) {
+      console.log(`  [${d.pid}] ${d.text}${d.strength === 'block' ? ' · hard rule' : ''}`);
+      if (d.why) console.log(`      why: ${d.why}`);
+      console.log(`      applies to: ${scopeLabel(d)}${d.expiry ? ` · ${expiryLabel(d.expiry)}` : ''}`);
+      for (const id of d.replaces || []) {
+        const old = ledger.rules.find((r) => r.id === id);
+        if (old) console.log(`      replaces [${id}]: ${old.text}`);
+      }
+      if (d.quote) console.log(`      from: "${d.quote}"`);
+    }
+    return;
+  }
+
+  if (sub === 'discard') {
+    const removed = dir ? removePending(dir, root, pids) : [];
+    console.log(
+      removed.length
+        ? `Discarded ${removed.length} captured rule(s); nothing was written. Stop following them in this session.`
+        : 'No captured rules were waiting.'
+    );
+    return;
+  }
+
+  if (sub === 'approve') {
+    if (!chosen.length) {
+      console.log('No captured rules are waiting for approval.');
+      return;
+    }
+    const ledger = loadLedger(root);
+    const git = gitInfo(root);
+    const saved = [];
+    const failed = [];
+    for (const d of chosen) {
+      try {
+        // A rule an earlier draft in this batch already replaced isn't replaced twice.
+        const replaces = (d.replaces || []).filter((id) => ledger.rules.find((r) => r.id === id && r.status === 'active'));
+        const rule = addRule(ledger, { ...d, replaces, role: 'user', via: 'capture' }, { git });
+        saved.push({ draft: d, rule, replaced: replaces.map((id) => ledger.rules.find((r) => r.id === id)) });
+      } catch (err) {
+        failed.push({ draft: d, reason: err.message });
+      }
+    }
+    let summary = null;
+    if (saved.length) {
+      saveLedger(root, ledger);
+      summary = renderAll(root, ledger);
+      removePending(dir, root, saved.map((s) => s.draft.pid));
+    }
+    for (const { rule, replaced } of saved) {
+      console.log(`📌 Remembered [${rule.id}] for ${scopeLabel(rule)}: ${rule.text}`);
+      for (const r of replaced) console.log(`   Replaced [${r.id}]: ${r.text}. It no longer applies, in this session too.`);
+    }
+    for (const { draft, reason } of failed) console.log(`   Not saved [${draft.pid}]: ${reason} (still pending)`);
+    if (saved.length) {
+      console.log(`   ${budgetLine(summary)}`);
+      console.log(`   ${STALE_NOTE}`);
+    }
+    if (failed.length && !saved.length) process.exitCode = 1;
+    return;
+  }
+  throw new Error('Usage: nsit pending <list|approve|discard> [ids]');
+}
+
 function cmdRender(root) {
   const summary = renderAll(root, loadLedger(root));
   console.log(budgetLine(summary));
@@ -164,11 +251,12 @@ export function main(argv) {
       case 'list': return cmdList(root, flags);
       case 'forget': return cmdForget(root, positional, flags);
       case 'render': return cmdRender(root);
+      case 'pending': return cmdPending(root, positional, flags);
       case 'where':
         console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
         return;
       default:
-        console.log('Usage: nsit <add|list|forget|render|where>  (see the top of lib/cli.mjs)');
+        console.log('Usage: nsit <add|list|forget|render|where|pending>  (see the top of lib/cli.mjs)');
         process.exitCode = command ? 1 : 0;
     }
   } catch (err) {

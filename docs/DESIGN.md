@@ -20,6 +20,12 @@ Living record of the design, built by grilling. Settled decisions are numbered (
 - Node.js is not guaranteed with the native installer; only a shell is. Persistent plugin state belongs in `${CLAUDE_PLUGIN_DATA}`.
 - Nothing documented stops a nested `claude -p` from re-firing our hooks: guard with our own env var.
 - Confirmed by running the plugin (2026-12-14): the plugin's `bin/` is on the Bash tool's PATH; rule files in a *subfolder* of `.claude/rules/` with `paths:` load when Claude edits a matching file and stay out otherwise; in headless `-p` mode skills can't show question buttons and ask in text instead.
+- Confirmed by running slice 2 (2026-12-14, Claude Code 2.1.331):
+  - A Stop hook with `asyncRewake: true` runs in the background and, on exit 2, wakes Claude with its stderr as a "Stop hook feedback" reminder, also in `-p` mode (the process waits for it). With `async: true` set as well, the rewake was never delivered in `-p` mode, so the hook uses `asyncRewake` alone.
+  - The rewake reminder is prefixed with the hook's full command path and followed by a line naming the plugin: about 40 tokens we don't control.
+  - A hook that rewakes on every Stop loops until Claude Code overrides it after 9 turns. Ours only fires for a turn the prompt hook marked, and the woken turn is never marked.
+  - Hooks get `CLAUDE_PLUGIN_DATA`; the Bash tool (where `nsit` runs) doesn't, so `nsit` finds `~/.claude/plugins/data/never-say-it-twice*` itself.
+  - In `-p` mode the Skill tool needs a permission the run can't grant, so the offer gives Claude the `nsit pending` commands directly and the skill is needed only for Review.
 - A session keeps the `CLAUDE.md` it loaded at start. After a rule changes mid-session, `nsit` tells Claude the generated files are current and the earlier copy is out of date.
 
 ## Decisions
@@ -137,6 +143,30 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
 - Skills: `remember` (draft → dry-run preview → Approve / Review / Don't do anything → save; replaces contradicting rules), `rules` (compact list injected with `!nsit list`), `forget`.
 - Tests: 15 unit tests (`npm test` in `solution/`). Headless runs on a sample project confirmed: scoped rule loaded and followed in `src/api`, absent in `src/ui`; `/rules` output; `/remember` save and replace; a new session recalls the latest rule.
 - Not yet: the one-time import of existing `CLAUDE.md` lines (D19) and the README (needed for `./check`).
+
+### Slice 2 — done (2026-12-14)
+- **Hooks** (`solution/hooks/hooks.json`, wired with `${CLAUDE_PLUGIN_ROOT}`), each a plain-shell fast path in front of dependency-free Node, failing open (no Node, no `claude`, a failed or garbled model answer: exit 0, nothing shown):
+  - `prompt.sh` (UserPromptSubmit): a coarse `grep` on the prompt field. Nothing matches: exit at once, no context. Otherwise `lib/capture.mjs` keeps the rule-like sentences that aren't temporary ("for now", "while I debug", "just this once", "today"…) and marks the turn in `${CLAUDE_PLUGIN_DATA}/turns/` (masked, deleted when processed). It adds no context and blocks nothing. The one exception: once per session, if a captured batch is waiting that this session wasn't offered, it adds the batch as short context.
+  - `stop.sh` (Stop, `asyncRewake`, 120 s timeout): exits at once unless the turn was marked. Then it reads the marked prompt, the last assistant message and a best-effort tail of the transcript, masks secrets, and makes one headless call: `claude -p --model haiku` with its own system prompt, no tools, no settings sources, no MCP, no session saved, run with `NSIT_NESTED=1` so every hook of ours exits at once inside it (no recursion). Drafts come back in the `nsit add` shape. `cleanDrafts` drops temporary and sensitive ones, duplicates of existing or pending rules, and `replaces` ids that aren't active rules (D19), and dry-runs each through the ledger's own checks. What's left is kept as pending in `${CLAUDE_PLUGIN_DATA}/pending/<project>.json`, and the hook exits 2 to wake Claude once.
+- **Approval** (D6, D12): the wake-up message lists the drafts ("follow them this session only until approved") and the three choices. `nsit pending list|approve [ids]|discard [ids]`. Approve saves through the same ledger path as `nsit add` (`origin.via: "capture"`; the quote stays local). Don't do anything writes nothing. The `approve-rules` skill handles Review one draft at a time. Pending drafts are never written into the project and expire after 14 days.
+- **Tests:** 32 unit tests (`npm test`), 17 of them new: keyword filter (and that the shell filter lets every candidate through), temporary-remark dropping, masking, draft cleaning, pending state, once-per-session offer, the recursion guard both ways, the Stop hook end to end with a stand-in `claude`, failing open, `nsit pending`. `claude plugin validate solution` passes (warnings: author, licence, icon).
+- **Headless run** (`./try-plugin <sample> -p`, sample Node project in the scratchpad):
+  1. "Add a formatDate helper… By the way, we use pnpm in this project, never npm, because the lockfile is pnpm-lock.yaml." → the helper was written; then the Stop hook woke Claude, which offered "Use pnpm for all package commands in this project; never use npm." with Approve / Review / Don't do anything, in text.
+  2. `--continue "Approve"` → saved as `[rbb0b]` with why, `via: capture`, branch and commit; `CLAUDE.md` block regenerated; pending emptied.
+  3. New session: "What exact install command should I run to add lodash?" → `pnpm add lodash`. Control with no plugin on a clean clone: `npm install lodash`.
+- **Cost against D4** (median of 40 runs on this machine; tokens ≈ characters / 4):
+
+  | Case | Extra time on the prompt | Main-session tokens |
+  |---|---|---|
+  | Prompt with no rule-like words (most prompts) | ~9 ms (shell only) | 0 |
+  | Rule-like prompt (turn marked) | ~60 ms (Node start + one `git rev-parse`) | 0 |
+  | End of a marked turn | none: background, ~5–8 s for the Haiku call | ~90 for one draft (about +20 per extra draft), plus ~40 of Claude Code's own wrapper: ~130 |
+  | Batch waiting, not yet offered in this session (next prompt or next session) | ~60 ms | ~95, once per session |
+  | Stop hook on an unmarked turn | none (background, ~10 ms) | 0 |
+
+  Plus the offer itself: one short assistant reply with the question. The Haiku call costs about a tenth of a cent and sends nothing but masked conversation text and the rule list to the model.
+- **Not verified:** the interactive wake-up while the session is idle (docs say it wakes at once; only `-p` was run); the AskUserQuestion buttons (headless shows the question in text, as the skill allows).
+- **Not yet:** the README (`./check`), and the D19 one-time import of existing `CLAUDE.md` lines (slice 1 leftover).
 
 ## Open questions
 

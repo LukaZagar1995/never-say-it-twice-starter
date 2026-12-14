@@ -69,6 +69,26 @@ export function findSensitive(text) {
   return [...found];
 }
 
+/**
+ * Returns the text with every secret or personal detail replaced by "[removed]". Used before anything the user
+ * said is kept even briefly in local state or sent to the capture model.
+ */
+export function maskSensitive(text) {
+  if (typeof text !== 'string' || text === '') return '';
+  let out = text;
+  for (const [, re] of [...SECRET_PATTERNS, ...PERSONAL_PATTERNS]) {
+    out = out.replace(new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'), '[removed]');
+  }
+  out = out.replace(/[A-Za-z0-9+/_=-]{32,}/g, (s) =>
+    /^[0-9a-f]+$/i.test(s) && s.length <= 64 ? s : /[0-9]/.test(s) && /[A-Za-z]/.test(s) && shannonBits(s) > 4.2 ? '[removed]' : s
+  );
+  out = out.replace(/\b(?:\d[ -]?){13,19}\b/g, (s) => {
+    const d = s.replace(/\D/g, '');
+    return d.length >= 13 && d.length <= 19 && luhnValid(d) ? '[removed]' : s;
+  });
+  return out;
+}
+
 export class SensitiveContentError extends Error {
   constructor(kinds) {
     super(

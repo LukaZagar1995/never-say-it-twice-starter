@@ -65,3 +65,42 @@ test('bad JSON is an error, not a crash', () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /needs the rule as JSON/);
 });
+
+test('pending: list, approve some, discard the rest; discard writes nothing', async () => {
+  const { addPending } = await import('../lib/pending.mjs');
+  const root = project();
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'nsit-data-'));
+  const run2 = (args) =>
+    spawnSync(nsit, ['pending', ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, NSIT_PROJECT_DIR: '', CLAUDE_PLUGIN_DATA: data } });
+  const old = run(root, ['add'], JSON.stringify({ text: 'Use npm.' }));
+  const oldId = /\[(r[0-9a-f]{4})\]/.exec(old.stdout)[1];
+  const d = (text, extra = {}) => ({ text, why: '', scope: { paths: [] }, strength: 'remind', expiry: null, replaces: [], ...extra });
+  addPending(data, root, [
+    d('Use pnpm, never npm.', { why: 'one lockfile', replaces: [oldId], quote: 'we use pnpm, never npm' }),
+    d('Use tabs.'),
+    d('Avoid default exports.', { scope: { paths: ['src/**'] } }),
+  ]);
+
+  const list = run2(['list']);
+  assert.match(list.stdout, /3 rule\(s\) captured/);
+  assert.match(list.stdout, new RegExp(`replaces \\[${oldId}\\]: Use npm\\.`));
+  assert.match(list.stdout, /from: "we use pnpm, never npm"/);
+
+  const approve = run2(['approve', 'p1', 'p3']);
+  assert.equal(approve.status, 0, approve.stderr);
+  assert.match(approve.stdout, /📌 Remembered \[r[0-9a-f]{4}\] for whole project: Use pnpm, never npm\./);
+  assert.match(approve.stdout, new RegExp(`Replaced \\[${oldId}\\]`));
+  const ledger = JSON.parse(fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8'));
+  const saved = ledger.rules.find((r) => r.text === 'Use pnpm, never npm.');
+  assert.equal(saved.origin.via, 'capture');
+  assert.equal(saved.origin.role, 'user');
+  assert.ok(!('quote' in saved), 'the quote stays local');
+  assert.match(fs.readFileSync(path.join(root, 'CLAUDE.md'), 'utf8'), /Use pnpm, never npm\./);
+
+  assert.equal(run2(['approve', 'p9']).status, 1);
+  const before = fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8');
+  const discard = run2(['discard']);
+  assert.match(discard.stdout, /Discarded 1 captured rule\(s\); nothing was written/);
+  assert.equal(fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8'), before);
+  assert.match(run2(['list']).stdout, /No captured rules are waiting/);
+});
