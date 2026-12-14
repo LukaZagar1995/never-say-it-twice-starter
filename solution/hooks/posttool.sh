@@ -19,6 +19,15 @@ cmd=${input#*\"command\":\"}
 [ "$cmd" = "$input" ] && { cmd=${input#*\"command\": \"}; [ "$cmd" = "$input" ] && exit 0; }
 cmd=${cmd%%\",\"*}
 
+# A merge, pull or rebase that stopped on conflicts (design P11b): if the rule files are among them, Node merges
+# them rule by rule at once and tells Claude in a line or two. Nothing else runs for this call.
+case $cmd in *git*merge*|*git*pull*|*git*rebase*|*git*cherry-pick*|*git*revert*|*git*stash*)
+  case $input in *CONFLICT*)
+    command -v node >/dev/null 2>&1 && printf '%s' "$input" | node "${0%/*}/posttool.mjs" "$mode" conflict 2>/dev/null
+    exit 0 ;;
+  esac ;;
+esac
+
 # A piped command (`npm test 2>&1 | tail -40`) exits with the viewer's status: its output may still say it failed.
 soft=
 if [ "$mode" = ok ]; then

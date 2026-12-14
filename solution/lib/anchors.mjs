@@ -8,7 +8,11 @@
 // Only what exists when the rule is saved becomes an anchor, so things a rule bans or plans for are not
 // anchors. Identifiers in a "never / don't / instead of" clause are left out as well: a banned name
 // disappearing from the code is the rule working, not the rule going stale.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { inScope, isOwnFile } from './checks.mjs';
+import { projectKey } from './pending.mjs';
 
 const GLOB_CHARS = /[*?[{]/;
 const MAX_ANCHORS = 12;
@@ -209,15 +213,76 @@ export function recordAnchors(repo, rule) {
   return checkAnchors(repo, rule, candidates).present.slice(0, MAX_ANCHORS);
 }
 
-/** Records anchors on every active rule that has none yet (rules saved before slice 4). Returns how many. */
-export function backfillAnchors(repo, ledger) {
-  let n = 0;
-  for (const r of ledger.rules) {
-    if (r.status !== 'active' || Array.isArray(r.anchors)) continue;
-    r.anchors = recordAnchors(repo, r);
-    n++;
+// ---- The local cache (design P6) -------------------------------------------------------------------------
+// Anchors are worked out when a rule is saved and kept on this machine, in the plugin's data folder
+// (anchors/<project>.json), never in the committed ledger: session start must not rewrite committed files.
+// A rule with no cached anchors (saved on another machine or branch) gets them at its first session start here,
+// from the code as it is then. The cache entry carries a signature of the rule's text, scope and check, so a
+// rule whose line changed is worked out again.
+
+const cachePath = (dir, root) => path.join(dir, 'anchors', `${projectKey(root)}.json`);
+export const anchorSig = (rule) =>
+  crypto.createHash('sha1').update(JSON.stringify([rule.text, (rule.scope && rule.scope.paths) || [], rule.check || null])).digest('hex').slice(0, 12);
+
+export function loadAnchorCache(dir, root) {
+  if (!dir) return {};
+  try {
+    return JSON.parse(fs.readFileSync(cachePath(dir, root), 'utf8')) || {};
+  } catch {
+    return {};
   }
-  return n;
+}
+
+export function saveAnchorCache(dir, root, cache) {
+  if (!dir) return;
+  try {
+    const p = cachePath(dir, root);
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cache) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, p);
+  } catch {
+    /* fail open: anchors are worked out again next time */
+  }
+}
+
+/** Keeps a just-saved rule's anchors in the cache. */
+export function cacheAnchors(dir, root, rule, anchors) {
+  if (!dir) return;
+  const cache = loadAnchorCache(dir, root);
+  cache[rule.id] = { sig: anchorSig(rule), anchors };
+  saveAnchorCache(dir, root, cache);
+}
+
+/**
+ * Puts each active rule's anchors on it (`rule.anchors`, never saved into the ledger): from the cache, from a
+ * version 1 ledger being converted, or, with `repo`, worked out now for rules that have none yet (and cached).
+ * Returns how many were worked out now.
+ */
+export function attachAnchors(ledger, { dir = null, root, repo = null } = {}) {
+  const cache = loadAnchorCache(dir, root);
+  const fromConversion = ledger.convertedAnchors || {};
+  let computed = 0;
+  let changed = false;
+  for (const r of ledger.rules) {
+    if (r.status !== 'active') continue;
+    const sig = anchorSig(r);
+    const hit = cache[r.id];
+    if (hit && hit.sig === sig && Array.isArray(hit.anchors)) {
+      r.anchors = hit.anchors;
+    } else if (Array.isArray(fromConversion[r.id])) {
+      r.anchors = fromConversion[r.id];
+      cache[r.id] = { sig, anchors: r.anchors };
+      changed = true;
+    } else if (repo) {
+      r.anchors = recordAnchors(repo, r);
+      cache[r.id] = { sig, anchors: r.anchors };
+      computed++;
+      changed = true;
+    }
+  }
+  if (changed) saveAnchorCache(dir, root, cache);
+  return computed;
 }
 
 // ---- Repoint suggestions --------------------------------------------------------------------------------

@@ -7,8 +7,11 @@
 //                            rule broken once is still blocked at edit time (D9); never offered again.
 //   The batch also holds what session start found (D16, D17): stale rules (s1, s2…: repoint / rewrite / expire)
 //   and rules whose revisit date came (d1, d2…: keep / change / expire).
-//   dismissed/<project>.json   stale and revisit findings the user chose "Don't do anything" for: not offered
-//                            again for 14 days.
+//   The batch also holds what other branches showed (P10): a rule this branch adds that another pending branch
+//   adds too or contradicts (b1, b2…: use theirs / merge into one / keep both / drop mine), and after a merge,
+//   two rules that now contradict on this branch (c1, c2…: keep A / keep B / merge into one).
+//   dismissed/<project>.json   stale, revisit and duplicate findings the user chose "Don't do anything" for: not
+//                            offered again for 14 days. Contradictions are never dismissed: they block the push.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -125,7 +128,7 @@ const pendingPath = (dir, root) => path.join(dir, 'pending', `${projectKey(root)
 
 export function loadPending(dir, root, { now = new Date() } = {}) {
   const data = (dir && readJson(pendingPath(dir, root))) || null;
-  const empty = { root, drafts: [], violations: [], stale: [], revisits: [], offered: {} };
+  const empty = { root, drafts: [], violations: [], stale: [], revisits: [], branches: [], merged: [], offered: {} };
   if (!data || !Array.isArray(data.drafts)) return empty;
   const cutoff = now.getTime() - PENDING_MAX_AGE_DAYS * 86400e3;
   // Drafts expire; violations don't: they are facts, and escalation depends on them.
@@ -133,13 +136,16 @@ export function loadPending(dir, root, { now = new Date() } = {}) {
   data.violations = Array.isArray(data.violations) ? data.violations : [];
   data.stale = Array.isArray(data.stale) ? data.stale : [];
   data.revisits = Array.isArray(data.revisits) ? data.revisits : [];
+  data.branches = Array.isArray(data.branches) ? data.branches : [];
+  data.merged = Array.isArray(data.merged) ? data.merged : [];
   data.offered = data.offered || {};
   return data;
 }
 
 /** True when the batch holds anything at all. */
 export const batchSize = (data) =>
-  data.drafts.length + data.violations.length + (data.stale || []).length + (data.revisits || []).length;
+  data.drafts.length + data.violations.length + (data.stale || []).length + (data.revisits || []).length +
+  (data.branches || []).length + (data.merged || []).length;
 
 export function savePending(dir, root, data) {
   const p = pendingPath(dir, root);
@@ -248,7 +254,7 @@ export function markOffered(dir, root, sessionId, now = new Date()) {
 
 const DISMISS_DAYS = 14;
 const dismissedPath = (dir, root) => path.join(dir, 'dismissed', `${projectKey(root)}.json`);
-const ITEM_LISTS = { s: 'stale', d: 'revisits' };
+export const ITEM_LISTS = { s: 'stale', d: 'revisits', b: 'branches', c: 'merged' };
 
 function loadDismissed(dir, root, now = new Date()) {
   const data = (dir && readJson(dismissedPath(dir, root))) || {};
@@ -308,11 +314,11 @@ export function removeItems(dir, root, { ids = null, keep = null } = {}) {
 /** Don't do anything, for stale / revisit items: out of the batch and not offered again for 14 days. */
 export function dismissItems(dir, root, ids = null, now = new Date()) {
   const data = loadPending(dir, root);
-  const all = [...data.stale, ...data.revisits];
+  const all = [...data.stale, ...data.revisits, ...data.branches, ...data.merged];
   const removed = removeItems(dir, root, { ids: ids && ids.length ? ids : all.map((i) => i.id) });
   if (removed.length) {
     const d = loadDismissed(dir, root, now);
-    for (const i of removed) d[i.key] = now.toISOString();
+    for (const i of removed) if (i.kind !== 'contradiction') d[i.key] = now.toISOString();
     writeJson(dismissedPath(dir, root), d);
   }
   return removed;
@@ -340,6 +346,8 @@ const HOW_TO_OFFER =
   "Offer once: Approve / Review / Don't do anything (AskUserQuestion, else in text). " +
   'Approve: `nsit pending approve [ids]`. Don\'t: `nsit pending discard [ids]` (no ids: all). Review: approve-rules skill.';
 const HOW_TO_CHOOSE = 'One item: `nsit pending repoint|rewrite|expire|keep <id>`.';
+const HOW_TO_B = 'b: `nsit pending theirs|merge|both|drop <id>`.';
+const HOW_TO_C = 'c: `nsit pending keep <id> <rule id>|merge <id>`.';
 
 const clipText = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
 const MAX_ITEM_LINES = 4;
@@ -368,6 +376,13 @@ function suggestionLabel(s) {
 
 const staleLine = (s, n) => `- rule ${s.ruleId} "${clipText(s.text, n)}": ${missingLabel(s.missing)}. ${suggestionLabel(s)}. [${s.id}]`;
 const revisitLine = (d, n) => `- rule ${d.ruleId} "${clipText(d.text, n)}": revisit date ${d.date} reached. Approve keeps it. [${d.id}]`;
+const KIND_WORDS = { same: 'same as', narrower: 'overlaps', contradiction: 'CONTRADICTS' };
+/** A rule this branch adds next to one another pending branch adds (P10). */
+const branchLine = (b, n) =>
+  `- ${b.mine.id} "${clipText(b.mine.text, n)}" ${KIND_WORDS[b.kind] || 'overlaps'} ${b.theirs.id} on ${b.branch} [${b.id}]`;
+/** Two rules that met in a merge (P3). */
+const mergedLine = (c, n) =>
+  `- ${c.a.id} "${clipText(c.a.text, n)}" ${c.kind === 'contradiction' ? 'contradicts' : 'repeats'} ${c.b.id} "${clipText(c.b.text, n)}": keep A / keep B / merge [${c.id}]`;
 
 /** How much of the batch to spell out. Session start tightens this until its context fits ~300 tokens (D4). */
 export const FULL = { items: MAX_ITEM_LINES, clip: 60 };
@@ -388,7 +403,7 @@ const lessonLine = (d, n = 90) => {
 };
 const LESSONS_HEADER = 'never-say-it-twice drafted lesson(s) from what went wrong. Not saved; follow them this session only until approved:';
 
-function batchLines(allDrafts, violations, draftsHeader, { stale = [], revisits = [] } = {}, caps = FULL) {
+function batchLines(allDrafts, violations, draftsHeader, { stale = [], revisits = [], branches = [], merged = [] } = {}, caps = FULL) {
   const lines = [];
   const drafts = allDrafts.filter((d) => !d.lesson);
   const lessons = allDrafts.filter((d) => d.lesson);
@@ -399,11 +414,18 @@ function batchLines(allDrafts, violations, draftsHeader, { stale = [], revisits 
   }
   if (stale.length) lines.push('Stale rules (they name code that moved or went away): repoint / rewrite / expire?', ...capped(stale.map((x) => staleLine(x, caps.clip)), caps.items));
   if (revisits.length) lines.push('Rules to revisit: still valid? keep / change / expire.', ...capped(revisits.map((x) => revisitLine(x, caps.clip)), caps.items));
+  if (branches.length) lines.push('Rules another branch also adds: use theirs (Approve) / merge into one wording / keep both / drop mine?', ...capped(branches.map((x) => branchLine(x, caps.clip)), caps.items));
+  if (merged.length) lines.push('Rules that met in a merge:', ...capped(merged.map((x) => mergedLine(x, caps.clip - 10)), caps.items));
   return lines;
 }
 
 const howTo = (items = {}) =>
-  (items.stale || []).length || (items.revisits || []).length ? `${HOW_TO_OFFER} ${HOW_TO_CHOOSE}` : HOW_TO_OFFER;
+  [
+    HOW_TO_OFFER,
+    (items.stale || []).length || (items.revisits || []).length ? HOW_TO_CHOOSE : '',
+    (items.branches || []).length ? HOW_TO_B : '',
+    (items.merged || []).length ? HOW_TO_C : '',
+  ].filter(Boolean).join(' ');
 
 /** stderr of the Stop hook when it wakes Claude right after capture (design D12). */
 export function rewakeMessage(drafts, violations = [], items = {}) {

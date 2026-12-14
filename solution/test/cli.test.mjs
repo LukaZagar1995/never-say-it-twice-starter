@@ -23,7 +23,7 @@ test('add, list, forget round trip in a git project', () => {
   const root = project();
   const add = run(root, ['add'], JSON.stringify({ text: "Use fetch; don't add axios.", why: 'bundle size', scope: { paths: ['src/api/**'] } }));
   assert.equal(add.status, 0, add.stderr);
-  assert.match(add.stdout, /📌 Remembered \[r[0-9a-f]{4}\] for src\/api\/\*\*: Use fetch; don't add axios\./);
+  assert.match(add.stdout, /📌 Remembered \[r[0-9a-f]{8}\] for src\/api\/\*\*: Use fetch; don't add axios\./);
 
   const ledger = JSON.parse(fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8'));
   const rule = ledger.rules[0];
@@ -73,7 +73,7 @@ test('pending: list, approve some, discard the rest; discard writes nothing', as
   const run2 = (args) =>
     spawnSync(nsit, ['pending', ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, NSIT_PROJECT_DIR: '', CLAUDE_PLUGIN_DATA: data } });
   const old = run(root, ['add'], JSON.stringify({ text: 'Use npm.' }));
-  const oldId = /\[(r[0-9a-f]{4})\]/.exec(old.stdout)[1];
+  const oldId = /\[(r[0-9a-f]{8})\]/.exec(old.stdout)[1];
   const d = (text, extra = {}) => ({ text, why: '', scope: { paths: [] }, strength: 'remind', expiry: null, replaces: [], ...extra });
   addPending(data, root, [
     d('Use pnpm, never npm.', { why: 'one lockfile', replaces: [oldId], quote: 'we use pnpm, never npm' }),
@@ -88,7 +88,7 @@ test('pending: list, approve some, discard the rest; discard writes nothing', as
 
   const approve = run2(['approve', 'p1', 'p3']);
   assert.equal(approve.status, 0, approve.stderr);
-  assert.match(approve.stdout, /📌 Remembered \[r[0-9a-f]{4}\] for whole project: Use pnpm, never npm\./);
+  assert.match(approve.stdout, /📌 Remembered \[r[0-9a-f]{8}\] for whole project: Use pnpm, never npm\./);
   assert.match(approve.stdout, new RegExp(`Replaced \\[${oldId}\\]`));
   const ledger = JSON.parse(fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8'));
   const saved = ledger.rules.find((r) => r.text === 'Use pnpm, never npm.');

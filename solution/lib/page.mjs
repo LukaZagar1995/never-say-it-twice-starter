@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { activeRules, originLabel, cleanSessionId } from './ledger.mjs';
+import { activeRules, originLabel, cleanSessionId, revisitDue } from './ledger.mjs';
 import { claudeBlock, estimateTokens } from './render.mjs';
 import { maskSensitive } from './redact.mjs';
 import { projectKey, missingLabel } from './pending.mjs';
@@ -57,7 +57,7 @@ export function ruleState(rule, { stale = [], revisits = [], today = new Date().
   if (rule.status !== 'active') return STATES[rule.status] ? rule.status : 'retired';
   if (stale.some((s) => s.ruleId === rule.id)) return 'stale';
   if (revisits.some((d) => d.ruleId === rule.id)) return 'revisit-due';
-  if (rule.expiry && rule.expiry.kind === 'revisit' && rule.expiry.date <= today) return 'revisit-due';
+  if (revisitDue(rule, today)) return 'revisit-due';
   return 'active';
 }
 
@@ -317,7 +317,7 @@ function historyEvent(h) {
 }
 
 const linkIds = (text) =>
-  esc(text).replace(/\b(r[0-9a-f]{4})\b/g, (id) => `<a href="#rule-${id}">${id}</a>`);
+  esc(text).replace(/\b(r[0-9a-f]{8}|r[0-9a-f]{4})\b/g, (id) => `<a href="#rule-${id}">${id}</a>`);
 
 function ruleCard(m) {
   const r = m.rule;

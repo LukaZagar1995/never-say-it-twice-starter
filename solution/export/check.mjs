@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 export const OWN_DIRS = ['.claude/never-say-it-twice/', '.claude/rules/never-say-it-twice/'];
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MAX_LINE = 2000;
-const GENERATED_RULE_LINE = /^- .*\[r[0-9a-f]{4}\]$/;
+const GENERATED_RULE_LINE = /^- .*\[r[0-9a-f]{4,8}\]$/;
 
 // ---- Diffs and scope (kept in step with the plugin's lib/checks.mjs; a unit test compares them) --------------
 
@@ -116,9 +116,26 @@ const regexFor = (check) => {
   }
 };
 
+/** The ledger format this script understands. A newer one is not checked ("update the plugin"). */
+export const LEDGER_VERSION = 2;
+
+/** Ids of rules that expired (format 2: an `expired` event file in events/, the rule's line unchanged). */
+export function expiredIds(root) {
+  try {
+    return new Set(
+      fs.readdirSync(path.join(root, '.claude', 'never-say-it-twice', 'events'))
+        .map((n) => /^\d{4}-\d{2}-\d{2}-(r[0-9a-f]{4,8})-expired-[0-9a-f]{6}\.json$/.exec(n))
+        .filter(Boolean)
+        .map((m) => m[1])
+    );
+  } catch {
+    return new Set();
+  }
+}
+
 /** Splits the ledger's active rules into those this script checks and those it can't. */
-export function splitRules(ledger) {
-  const active = (ledger && Array.isArray(ledger.rules) ? ledger.rules : []).filter((r) => r && r.status === 'active');
+export function splitRules(ledger, expired = new Set()) {
+  const active = (ledger && Array.isArray(ledger.rules) ? ledger.rules : []).filter((r) => r && r.status === 'active' && !expired.has(r.id));
   const checked = [];
   const notCheckable = [];
   for (const r of active) {
@@ -213,7 +230,10 @@ export function run(argv, { root = path.resolve(path.dirname(fileURLToPath(impor
     // Fail open, as the plugin does: a broken ledger never blocks work. Say so.
     return { code: 0, out: '', err: 'never-say-it-twice: the ledger could not be read; rules were not checked.' };
   }
-  const { checked, notCheckable } = splitRules(ledger);
+  if ((Number(ledger && ledger.version) || 1) > LEDGER_VERSION) {
+    return { code: 0, out: '', err: `never-say-it-twice: the ledger is format ${ledger.version}, newer than this check script; update the plugin and export the checks again. Rules were not checked.` };
+  }
+  const { checked, notCheckable } = splitRules(ledger, expiredIds(root));
   if (opts.list) {
     const out = [`Checked here (${checked.length}):`];
     for (const r of checked) out.push(`  [${r.id}] ${r.text}  /${r.check.pattern}/${r.check.flags || ''}${r.scope && r.scope.paths.length ? ` in ${r.scope.paths.join(', ')}` : ''}`);

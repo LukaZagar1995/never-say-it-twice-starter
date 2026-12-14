@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openRepo } from '../lib/repo.mjs';
 import {
-  anchorCandidates, recordAnchors, backfillAnchors, checkAnchors, suggestRepoint, replacePaths, knownRenames,
+  anchorCandidates, recordAnchors, attachAnchors, loadAnchorCache, checkAnchors, suggestRepoint, replacePaths, knownRenames,
 } from '../lib/anchors.mjs';
 import { addRule, emptyLedger } from '../lib/ledger.mjs';
 
@@ -62,16 +62,23 @@ test('recording keeps only anchors that exist now', () => {
   assert.deepEqual(kinds(recordAnchors(openRepo(root), scoped)), ['glob:src/api/**']);
 });
 
-test('backfill records anchors for active rules that have none, once', () => {
+test('anchors live in a local cache: worked out once for active rules, again when the rule changes', () => {
   const root = project();
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nsit-anc-')));
   const ledger = emptyLedger();
   const a = addRule(ledger, { text: 'Go through src/api/http.js for HTTP' });
   const b = addRule(ledger, { text: 'Old rule', scope: { paths: ['src/**'] } });
   b.status = 'retired';
-  assert.equal(backfillAnchors(openRepo(root), ledger), 1);
+  assert.equal(attachAnchors(ledger, { dir, root, repo: openRepo(root) }), 1);
   assert.deepEqual(kinds(a.anchors), ['path:src/api/http.js']);
   assert.equal(b.anchors, undefined, 'only active rules');
-  assert.equal(backfillAnchors(openRepo(root), ledger), 0, 'already recorded');
+  assert.deepEqual(kinds(loadAnchorCache(dir, root)[a.id].anchors), ['path:src/api/http.js']);
+  const again = { rules: [{ ...a, anchors: undefined }] };
+  assert.equal(attachAnchors(again, { dir, root, repo: openRepo(root) }), 0, 'from the cache');
+  assert.deepEqual(kinds(again.rules[0].anchors), ['path:src/api/http.js']);
+  const changed = { rules: [{ ...a, anchors: undefined, text: 'Go through src/api/other.js' }] };
+  assert.equal(attachAnchors(changed, { dir, root, repo: openRepo(root) }), 1, 'a changed rule is worked out again');
+  assert.equal(attachAnchors({ rules: [{ ...a, anchors: undefined, id: 'rffff' }] }, { dir, root }), 0, 'without a repo: nothing computed');
 });
 
 test('missing anchors: each kind', () => {

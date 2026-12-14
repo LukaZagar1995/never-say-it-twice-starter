@@ -50,6 +50,13 @@ Living record of the design, built by grilling. Settled decisions are numbered (
   - `--allowedTools "Bash(nsit:*)"` doesn't cover a heredoc (`nsit add <<'JSON'`) in `-p` mode: the call was denied. `nsit add --json '…'` was allowed.
   - A skill with `disable-model-invocation: true` still runs when the user types it in `-p` mode.
 
+- Confirmed by running slice 7 (2026-12-14, Claude Code 2.1.331, git 2.x):
+  - Two branches that each insert one line into a JSON array merge cleanly when the insertions are in different gaps, but only if the commas sit on lines of their own. With ordinary trailing commas, an insertion after the last element edits that element's line, so neighbouring insertions conflict. Two insertions into the same gap always conflict.
+  - `git merge` writes `CONFLICT (content): Merge conflict in <file>` to stdout. In `-p` mode a `PostToolUseFailure` hook's `additionalContext` reaches Claude, and Claude finished the merge from it.
+  - `--resume <id>` runs the SessionStart hook again.
+  - A PreToolUse deny on a chained command (`git add … && git commit … && git push`) stops the whole chain: the commit doesn't happen either.
+  - Each `git` process costs about 10–14 ms on this machine, so the branch scan is built around one `for-each-ref` call.
+
 ## Decisions
 
 ### D1 — Scope: the six scored jobs, centred on the violation loop
@@ -151,12 +158,50 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
 4. Expiry and stale detection at session start.
 5. Failure and bug lessons.
 6. Extensions: visual `/rules` page, pre-commit / CI export.
+7. Parallel branches and pending PRs (P1–P12).
 
 ### D21 — Testing
 - One scripted scenario per scored job, run with `./try-plugin` on a small sample project, each with an expected outcome.
 - Plain unit tests for the hook scripts: keyword filter, redaction, expiry checks, checkpoint detection.
 - Token cost measured with `/context` per slice, against D4.
 - Later: a real run on the user's own pet project.
+
+### P1–P12 — Parallel branches and pending PRs (settled by grilling, 2026-12-14; built in slice 7)
+**Fact, from a test merge:** two branches from the same base each add one rule with `nsit add`. Merging both into `main` conflicts in `.claude/never-say-it-twice/ledger.json` (both append to the end of one `rules` array) and in the generated `CLAUDE.md` block. Even after the conflicts are resolved by hand, two contradicting rules from the two branches ("use fetch; never axios" and "use axios") would both stay active: git can't see that conflict.
+
+Other committed writes that cause the same problem: session-start anchor backfill and expiry, and approved violation counts. All of them rewrite `ledger.json` on whichever branch the session is on.
+
+**The goal (user, round 1):** people work in parallel worktrees and branches. When several pending PRs add the same or a very similar rule, catch it and fix it *before* they are merged.
+
+Settled in round 1:
+- **P1 — Keep one ledger file.** No one-file-per-rule layout.
+- **P2 — Keep the `CLAUDE.md` block.** No one-generated-file-per-rule: more files would cost tokens and loading time.
+- **P3 — Contradictions are checked twice:** at push / PR against the default branch's rules (blocks the push, showing both rules), and at session start after a merge (batch item: keep A / keep B / merge into one). Both use a background model call.
+- **P4 — Rules travel with their branch.** A rule applies only on its branch until merged; no syncing between branches.
+- **P5 — The PR is the team's approval.** The batch approves a rule into your branch; the team approves it in PR review. `nsit pr-summary` lists the rules a branch adds, changes or retires, and Claude puts it in the PR description at `gh pr create`.
+- **P6 — Frequently changing data stays out of the rule entries.** Violations and expiry are add-only event files in `.claude/never-say-it-twice/events/`, and counts are worked out from them. A rule's anchors are worked out when it's saved and otherwise cached on the machine. Session start no longer rewrites committed files.
+- **P7 — Longer ids.** 8 hex characters are stored; a short prefix is accepted wherever it's unambiguous.
+
+Settled in round 2:
+- **P8 — Other pending work is found through git, not GitHub.** Every branch not merged into the default branch counts: local branches, which include other worktrees, and `origin/*` branches. For each, the rules it added since its merge-base are read from its ledger. At push / PR the plugin runs `git fetch` first; at session start it compares only with what's already local, with no network. No GitHub API.
+- **P9 — "Very similar" is decided in two steps.** A script finds candidates: rules with overlapping scope and identical or nearly identical normalised wording. A model judges only those candidates, at push / PR only, as one of: same rule, narrower version, contradiction, or unrelated. Rules whose scopes don't overlap are never compared.
+- **P10 — Fixing it before merge happens on your own branch.** A duplicate goes to the batch with these choices: **use theirs** (the default: copy their entry exactly, same id and origin, so both PRs make the identical change and git doesn't conflict), **merge into one wording** (the PR summary notes it for the other branch), **keep both** (recorded, never asked again), or **drop mine**. A contradiction blocks the push until one of these is chosen.
+- **P11 — Git conflicts in the single ledger.** (a) Rules are stored sorted by id, one rule per line, so different additions usually merge cleanly, even in the GitHub web interface. (b) `nsit resolve` merges two ledgers rule by rule, regenerates the `CLAUDE.md` block and marks them resolved. Claude runs it when a merge, pull or rebase stops on those files; people can run it in a terminal. (c) An optional git merge driver, installed with approval through `/export-checks`. A conflict reported on github.com is resolved locally with `nsit resolve`.
+
+Settled in round 3:
+- **P12 — Converting existing ledgers, marked as a breaking change.** When the plugin updates, the ledger is converted once, automatically, at the first session start. Existing rules keep their ids, new rules get 8-character ids, and stored violation and expiry data moves into event files. It's one ordinary change, visible in the PR. Because older plugin versions can't read the new format, this is marked as a **breaking change**:
+  - the ledger's `version` goes to 2;
+  - the plugin version goes up as a breaking release: from 0.1.0 to 0.2.0, since before 1.0 a breaking change raises the middle number (`plugin.json`, and the marketplace entry if it carries a version);
+  - the README notes it.
+
+  An older plugin that finds a ledger newer than it understands leaves it untouched and says "update the plugin", instead of rewriting it.
+
+### Breaking change in 0.2.0
+The ledger format went from 1 to 2 (P12), so the plugin went from 0.1.0 to 0.2.0: before 1.0 a breaking change raises the middle number (`solution/.claude-plugin/plugin.json`; the marketplace entry carries no version).
+- A format 1 ledger is converted once, at the first session start with 0.2.0 (or by the first `nsit` command that writes): same rules and ids; stored violation counts and expiry move into `events/`; anchors move into the local cache. It is one ordinary change to commit. Each branch converts its own copy; the conversion is deterministic, so two branches make the identical change, and `nsit resolve` handles the merge when they also added rules.
+- 0.1.0 has no such guard: it reads format 2 but writes it back in its own layout when it saves, and ignores `events/`. Update every machine that works on the project.
+- From 0.2.0 on, a plugin that finds a ledger newer than it understands leaves it untouched and says "update the plugin" (session start, `nsit`, the exported check script); checkpoints let work through.
+- `check.mjs` exported by 0.1.0 still reads a format 2 ledger, but doesn't know about expired events: run `/export-checks` again.
 
 ## Build status
 
@@ -407,36 +452,127 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
 - **Seen in the trial, for later:** a first attempt at run 1 used a heredoc and was denied (see the facts above). The capture hook rightly drafted the rule from that prompt as `p1`, since nothing was saved. Once run 1 saved the rule, `p1` was still offered, as a duplicate. It was discarded by hand. The batch could drop drafts that match a rule saved since.
 - **Not yet:** the README (`./check`) and D19's one-time import of existing `CLAUDE.md` lines.
 
+### Slice 7 — done (2026-12-14)
+- **Ledger format 2** (P1, P6, P7, P11a; `lib/ledger.mjs`, `lib/events.mjs`):
+  - Still one `ledger.json`. Rules are sorted by id, one rule per line, with the commas on lines of their own. Keys are written in a fixed order, so the same rule is the same bytes on every branch and machine.
+  - Why the commas: tried first in a scratch repo. With ordinary trailing commas, an addition after the last rule edits that rule's line, so additions in neighbouring places conflict. With commas on their own lines they merge. Two additions between the same two rules still conflict, because git can't order them. With `n` rules, two random new ids land in the same place about 1 time in `n + 1`; `nsit resolve` and the merge driver handle that case.
+  - New ids are `r` + 8 hex characters. Older `r` + 4 hex ids stay. A prefix of at least 3 characters (the `r` may be left out) works wherever an id does: `forget`, `replaces`, `pending keep`, `resolve --ours`. An exact id wins; an ambiguous prefix is refused with the matches listed.
+  - **Events:** `.claude/never-say-it-twice/events/<date>-<rule id>-<event>-<6 hex>.json`, one line each, add-only.
+    - `violated`: Approve on a recorded violation.
+    - `expired`: an expiry at session start, or "expire" chosen in the batch.
+    - `revisited`: "keep" on a revisit.
+    - Counts, the expired status and the revisit date are worked out when the ledger is loaded, and never written back. The rule's line doesn't change. Two branches never add the same file.
+  - **Anchors** live in `${CLAUDE_PLUGIN_DATA}/anchors/<project>.json`, keyed by rule id with a signature of the rule's text, scope and check. They are worked out when a rule is saved, and at session start on a machine that has none for a rule yet.
+  - **Session start never rewrites `ledger.json`** (except the one-time conversion). An expiry adds one event file and regenerates the generated files. A test checks the ledger's bytes after an expiry.
+  - The `CLAUDE.md` block and each scoped file list their rules sorted by id; the scoped files are sorted too. Same ledger, same bytes.
+- **Conversion and the version guard** (P12): see "Breaking change in 0.2.0" above.
+  - Conversion keeps the ids. Each `violated` history entry becomes an event; any stored count above that becomes events too. An `expired` status becomes an event, and the rule's line goes back to `active`. Anchors go into the cache.
+  - Conversion events are named by a hash of their content, so two branches converting the same ledger add identical files.
+  - Claude gets one line: "converted … a one-time change to commit" (~49 tokens).
+  - A newer ledger: `loadLedger` throws `LedgerTooNewError`, `saveLedger` refuses, and session start says "update the plugin" in one line (~53 tokens). The shell fast path lets a newer ledger through for that. Checkpoints fail open, `nsit` exits 1 with the message, and `check.mjs` exits 0 with a note.
+  - `plugin.json` is 0.2.0. `claude plugin validate` asked for no marketplace version.
+- **Finding other pending work** (P8, `lib/branches.mjs` `scanBranches`):
+  - The default branch is `origin/HEAD`'s target, else `main` or `master`; the `origin/` ref is used when there is one.
+  - Pending work means every branch `git for-each-ref --no-merged=<default tip>` lists under `refs/heads` (other worktrees included) and `refs/remotes/origin`. This branch, its own `origin/` copy and the default branch are left out; a tip under two names counts once.
+  - For each, the ledger at its tip and at its merge-base with the default branch is read with one `git cat-file --batch` and compared rule by rule: added, changed, retired. The default branch also counts, for the rules it gained since this branch left it.
+  - This branch is its working-tree ledger against its merge-base, so a rule approved but not yet committed counts too.
+  - Everything is cached in the data folder: merge-bases, ledger blobs by commit, each branch's changes by (tip, default tip), and the unmerged list under a fingerprint of every ref. Once warm, a scan is one `git for-each-ref`.
+  - A branch that changes no rule stops right there.
+  - At push / PR, and only when this branch changes rules: `git fetch --quiet --no-tags origin` first, never prompting, 20 s at most. At session start: local refs only. No GitHub API.
+- **Duplicates and contradictions** (P9, P10):
+  - **Candidates, by script.** Scopes must overlap: a whole-project rule overlaps everything, and two globs overlap when their fixed folders nest (unless both end in different extensions). The wording must be similar: the rules' topic words (lower case, punctuation, filler and "use / never / always / avoid" dropped, simple plurals folded) share at least one word and at least half of the shorter rule's.
+  - That is wider than "nearly identical", on purpose. Contradictions are rarely worded alike ("use fetch; never axios" vs "use axios for HTTP"), and the model sorts the candidates out.
+  - **Verdict.** The same wording and scope is "same" by script, with no model. Every other candidate goes into one Haiku call at push / PR. It reuses the slice 3 helper (`cachedCall` in `lib/model.mjs`: masked, no tools, `NSIT_NESTED`, 60 s, cached by request; an unreadable answer is used once and not kept). The answer is same / narrower / contradiction / unrelated, a reason, and for same or narrower a drafted merged wording.
+  - **At push / PR.** A contradiction denies the push: both rules, the other branch, the reason and the four commands (~131 tokens). A duplicate or narrower rule adds a note once (~105 tokens) and the push goes through. Both wait in the batch as `b1`, `b2`…
+  - **Use theirs** (the default; Approve does this): my entry goes, and what it replaced comes back from the merge-base. Their entry, and anything their entry replaced, is copied as stored on their branch: byte for byte. A test compares the lines.
+  - **Merge into one wording:** my rule takes the drafted wording (or `--text`) and the wider scope. The decision settles the pair until their rule changes, and the PR summary tells the other branch to take this entry.
+  - **Keep both:** recorded in the data folder; that pair is never asked again.
+  - **Drop mine:** my entry goes, and what it replaced comes back.
+  - "Don't do anything" dismisses a duplicate for 14 days. A contradiction keeps blocking.
+  - Session start runs the same scan on local refs with no model, so a word-for-word duplicate on a local branch is in the batch before the push.
+- **After a merge** (P3):
+  - At session start, the script pairs active rules that came from different branches (`origin.branch`) and pass the candidate filter, and that this machine never judged.
+  - It starts `hooks/judge.mjs` detached; session start doesn't wait.
+  - Haiku's contradictions and repeats become `c1`, `c2`…: keep A (`nsit pending keep c1 <id>` retires the other, with the reason), keep B, or merge into one new rule that replaces both (`merge`). `both` keeps both.
+  - Verdicts are remembered on the machine; a pair being judged isn't asked twice.
+- **`nsit resolve`** (P11b, `lib/resolve.mjs`):
+  - It reads git's three index stages of `ledger.json` with one `cat-file`, converts any format 1 stage, and merges rule by rule.
+  - A rule changed differently on both sides is listed with both versions, and nothing is written until `--ours <id>` or `--theirs <id>` settles it.
+  - Event files both sides added under one name are both kept.
+  - `CLAUDE.md`: the generated block is cut out of each stage, the user's own text is merged with `git merge-file`, and the block is regenerated from the merged ledger. If the user's own lines conflict, their markers stay and the file is left unstaged.
+  - Scoped rule files are regenerated, and everything resolved is `git add`ed.
+  - **The hook:** `posttool.sh` sees a `git merge / pull / rebase / cherry-pick / revert / stash` whose output says `CONFLICT`. It runs the resolve at once and gives Claude two or three lines (`PostToolUse` or `PostToolUseFailure` `additionalContext`). It runs the script directly instead of asking Claude to, which saves a turn.
+- **The merge driver** (P11c), installed only through `/export-checks --merge-driver`:
+  - The preview, then Approve, writes `export/merge-ledger.mjs` as `.claude/never-say-it-twice/merge-ledger.mjs` (Node only, no imports outside `node:`), a `.gitattributes` line, and this clone's `merge.never-say-it-twice.*` git config.
+  - The driver merges format 2 ledgers rule by rule. Anything else, or the same rule changed on both sides, exits 1: git reports a normal conflict and `nsit resolve` takes over.
+  - A unit test keeps it in step with `lib/resolve.mjs`.
+- **`nsit pr-summary`** (P5) prints a Markdown section: the rules the branch adds, changes or retires, then notes for other branches. The notes cover the identical entry on another branch, merged wordings ("`feat/a`: use this branch's entry"), pairs kept on purpose, and open items.
+  - At `gh pr create`, if the branch changes rules and the `--body` (or `--body-file`) lacks the section, the call is denied once per branch tip with the section to paste.
+  - A branch that changes no rule is never asked.
+- **Also changed:**
+  - `nsit branches` shows what the scan sees. `nsit pending list` shows `b` and `c` items. The approve-rules and export-checks skills cover the new choices.
+  - Fixed: the push review sent the generated `CLAUDE.md` rule lines to the model, so every push that added a project-wide rule paid for one Haiku call. Generated lines are now left out.
+  - `lib/model.mjs` no longer loads the capture prompt, which made session start's modules ~7 ms quicker to load.
+- **Tests:** 160 unit tests (`npm test`), 20 of them new in `test/branches.test.mjs`. Earlier tests were updated for format 2: counts are events, anchors are in the cache, ids have 8 hex characters, and the order is by id. The new tests cover:
+  - the format (layout, determinism, derived fields left out);
+  - ids and prefixes;
+  - events and counts, including two branches' events merging;
+  - the conversion (once, deterministic, the note);
+  - the newer-version guard everywhere: load, save, session start through the shell, `nsit`, checkpoints, `check.mjs`;
+  - a real two-branch `git merge` of different rules (ledger and `CLAUDE.md` clean, equal to a fresh render);
+  - a real same-place conflict resolved by the `PostToolUseFailure` hook;
+  - a same-rule conflict settled with `--ours`;
+  - the user's own `CLAUDE.md` lines conflicting;
+  - a format 1 side;
+  - the merge driver (parity, install, a real merge);
+  - candidates;
+  - the scan (worktree, local, `origin/`-only branches, cache, merged branches dropping out);
+  - a duplicate at push with use theirs, byte-identical, then merged as one rule;
+  - a contradiction at push with a stand-in `claude` (blocked, cached, not unblocked by Don't, unblocked by drop);
+  - merge and keep both;
+  - `pr-summary` and the `gh pr create` deny;
+  - after-merge `c` items with the background judge;
+  - the session-start duplicate with no network or model;
+  - failing open: no default branch, no git, no origin, a failing or garbled model, nested, `NSIT_NO_BRANCHES`.
+  - `claude plugin validate solution` passes (warning: author; the directory profile also wants a licence).
+- **Headless run** (`./try-plugin <worktree> -p --allowedTools "Bash(nsit:*)" "Bash(git:*)" "Bash(gh:*)"`). The sample was a small Node shop in the scratchpad: a bare `origin`, two rules on `main`, and two worktrees, `feat/a` and `feat/b`.
+  1. **Duplicate.** `feat/a`: "Run exactly: `nsit add …"Use pnpm for package commands, never npm"…` then commit and push." `feat/b`: the same with "Always use pnpm, not npm, for installs and scripts."
+     - At `feat/b`'s push, the hook fetched, and Haiku judged the pair "same" ("Both require pnpm for package commands and forbid npm"). The push went through with the note, and Claude offered use theirs / merge / keep both / drop.
+     - `--resume … "Use theirs."`: Claude ran `nsit pending approve b1`, committed and pushed. `feat/a`'s line was byte-identical in `feat/b`'s ledger.
+     - Merging `feat/a`, then `feat/b`, into `main`: no conflict, one pnpm rule, one line in `CLAUDE.md`.
+     - The first attempt of this run found a bug. Session start (which `--resume` runs again) pruned every batch item that wasn't stale or a revisit, so `b1` vanished. It was fixed, a test was added, and the run was repeated on a fresh copy.
+  2. **Two different rules** ("Name files in src in kebab case" in `src/**`, "Log errors with the request id"): `git merge` of both into `main` was clean, 4 rules. The first attempt landed both new ids after the last rule: the same place, a conflict, as expected about 1 time in 3 with two rules. That run became run 4.
+  3. **Contradiction.** `feat/a` adds "Use axios for all HTTP calls in src". `feat/b` adds "Use the built-in fetch for HTTP calls; never add axios" and asks to commit and push. The chained `git add && git commit && git push` was denied as a whole. Claude showed both rules and the four choices.
+     - "Option 2, with this wording: Use the built-in fetch for new HTTP calls; existing axios calls in src stay until they are migrated." → `nsit pending merge b1 --text …`, commit and push: it went through.
+     - The first attempt found a second bug: the merged wording counted as a new pair and was blocked again. A merge decision now settles the pair until their rule changes. Fixed, tested, and rerun.
+  4. **Forced conflict.** In `main`, after `feat/a` was merged: "Merge the branch feat/b into main with git merge feat/b, finish the merge…". `git merge` stopped on `ledger.json`; the `PostToolUseFailure` hook merged it rule by rule and staged it. Claude checked for markers, ran `git commit --no-edit`, and reported. Both rules were in the ledger and in the `CLAUDE.md` block.
+  5. **Extra: the PR summary.** "Open a pull request … gh pr create …", with a stand-in `gh` on `PATH` that only records its arguments, so nothing reached GitHub. The first call was denied with the section. Claude put it under its one-line body and ran it again. The recorded body held the section, with the note for `feat/a`.
+  6. **Extra: after a merge.** `feat/a` and `feat/b` were merged into `main` (a clean merge). In a new session: "What does src/http.js export?" Session start started the background judge, and Haiku answered "contradiction" within ~5 s. At the next prompt, Claude answered, then offered the two HTTP rules: keep A / keep B / merge.
+- **Cost against D4** (this machine; medians of 20–40 runs; one `git` process ≈ 10–14 ms; tokens ≈ characters / 4). The project had 20 rules, and 3 pending branches with rule changes (a worktree, a local branch, an `origin/`-only branch):
+
+  | Moment | Extra time | Main-session tokens |
+  |---|---|---|
+  | Ordinary Bash command (`ls`) | none: ~7–9 ms before and after (shell only) | 0 |
+  | Session start, nothing found (slice 6: ~65 ms) | +~15 ms (one `for-each-ref`); +~95 ms once after refs moved (merge-bases and blobs, then cached) | 0 |
+  | Session start, a word-for-word duplicate on a local branch | the same | ~130 for the batch offer, once |
+  | Session start after a merge, pairs never judged | the same; the Haiku call (~5 s) runs detached | 0 then; ~126 for the offer at the next prompt |
+  | Push / PR, the branch changes no rule | ~+15 ms (~90 ms against slice 6's ~75–100 ms; the scan stops after this branch) | 0 |
+  | Push / PR, the branch changes rules, nothing similar elsewhere | ~165 ms without fetch; ~225–395 ms with a fetch from a local bare remote; a real network remote adds its own round trip (not measured) | 0 |
+  | Push / PR with similar rules elsewhere | + one Haiku call, ~5 s (cached: `gh pr create` after `git push` pays nothing) | 0; ~105 for a duplicate note (once); ~131 for a contradiction deny |
+  | `gh pr create` on a branch that changes rules | as above | ~47 + the section (~78 for one rule; ~117 with a note for another branch), once per branch tip |
+  | A merge that stops on the rule files | ~140 ms for the hook's resolve | ~58 for the note |
+  | Conversion (once) / a newer ledger | — | ~49 / ~53 |
+
+- **Not verified:**
+  - Fetch time against a real network remote: the trial's remote was a local bare repository.
+  - Merges in the github.com web interface: only local `git merge` was run. The layout relies on plain line-by-line merging.
+  - The merge driver during `git rebase` and `git pull --rebase`, and the hook on a conflicted `pull` or `rebase`: unit-tested through `git merge` only (the hook matches all of them).
+  - Interactive question buttons: `-p` asks in text.
+- **Seen in the trial, for later:**
+  - Haiku's drafted merged wording tends to run long ("…keeping pnpm-lock.yaml as the single lockfile").
+  - The offer for `c` items still says "Approve", though Approve leaves them for a choice; Claude worded it sensibly anyway.
+- **Not yet:** the README (`./check`), which also needs to note the breaking change; D19's one-time import of existing `CLAUDE.md` lines.
+
 ## Open questions
 
-### Parallel branches (grilling started 2026-12-14)
-**Fact, from a test merge:** two branches from the same base each add one rule with `nsit add`. Merging both into `main` conflicts in `.claude/never-say-it-twice/ledger.json` (both append to the end of one `rules` array) and in the generated `CLAUDE.md` block. Even after the conflicts are resolved by hand, two contradicting rules from the two branches ("use fetch; never axios" and "use axios") would both stay active: git can't see that conflict.
-
-Other committed writes that cause the same problem: session-start anchor backfill and expiry, and approved violation counts. All of them rewrite `ledger.json` on whichever branch the session is on.
-
-**The goal (user, round 1):** people work in parallel worktrees and branches. When several pending PRs add the same or a very similar rule, catch it and fix it *before* they are merged.
-
-Settled in round 1:
-- **P1 — Keep one ledger file.** No one-file-per-rule layout.
-- **P2 — Keep the `CLAUDE.md` block.** No one-generated-file-per-rule: more files would cost tokens and loading time.
-- **P3 — Contradictions are checked twice:** at push / PR against the default branch's rules (blocks the push, showing both rules), and at session start after a merge (batch item: keep A / keep B / merge into one). Both use a background model call.
-- **P4 — Rules travel with their branch.** A rule applies only on its branch until merged; no syncing between branches.
-- **P5 — The PR is the team's approval.** The batch approves a rule into your branch; the team approves it in PR review. `nsit pr-summary` lists the rules a branch adds, changes or retires, and Claude puts it in the PR description at `gh pr create`.
-- **P6 — Frequently changing data stays out of the rule entries.** Violations and expiry are add-only event files in `.claude/never-say-it-twice/events/`, and counts are worked out from them. A rule's anchors are worked out when it's saved and otherwise cached on the machine. Session start no longer rewrites committed files.
-- **P7 — Longer ids.** 8 hex characters are stored; a short prefix is accepted wherever it's unambiguous.
-
-Settled in round 2:
-- **P8 — Other pending work is found through git, not GitHub.** Every branch not merged into the default branch counts: local branches, which include other worktrees, and `origin/*` branches. For each, the rules it added since its merge-base are read from its ledger. At push / PR the plugin runs `git fetch` first; at session start it compares only with what's already local, with no network. No GitHub API.
-- **P9 — "Very similar" is decided in two steps.** A script finds candidates: rules with overlapping scope and identical or nearly identical normalised wording. A model judges only those candidates, at push / PR only, as one of: same rule, narrower version, contradiction, or unrelated. Rules whose scopes don't overlap are never compared.
-- **P10 — Fixing it before merge happens on your own branch.** A duplicate goes to the batch with these choices: **use theirs** (the default: copy their entry exactly, same id and origin, so both PRs make the identical change and git doesn't conflict), **merge into one wording** (the PR summary notes it for the other branch), **keep both** (recorded, never asked again), or **drop mine**. A contradiction blocks the push until one of these is chosen.
-- **P11 — Git conflicts in the single ledger.** (a) Rules are stored sorted by id, one rule per line, so different additions usually merge cleanly, even in the GitHub web interface. (b) `nsit resolve` merges two ledgers rule by rule, regenerates the `CLAUDE.md` block and marks them resolved. Claude runs it when a merge, pull or rebase stops on those files; people can run it in a terminal. (c) An optional git merge driver, installed with approval through `/export-checks`. A conflict reported on github.com is resolved locally with `nsit resolve`.
-
-Settled in round 3:
-- **P12 — Converting existing ledgers, marked as a breaking change.** When the plugin updates, the ledger is converted once, automatically, at the first session start. Existing rules keep their ids, new rules get 8-character ids, and stored violation and expiry data moves into event files. It's one ordinary change, visible in the PR. Because older plugin versions can't read the new format, this is marked as a **breaking change**:
-  - the ledger's `version` goes to 2;
-  - the plugin version goes up as a breaking release: from 0.1.0 to 0.2.0, since before 1.0 a breaking change raises the middle number (`plugin.json`, and the marketplace entry if it carries a version);
-  - the README notes it.
-
-  An older plugin that finds a ledger newer than it understands leaves it untouched and says "update the plugin", instead of rewriting it.
-
-The parallel-branch design has no open questions left. It will be built as slice 7.
+None.

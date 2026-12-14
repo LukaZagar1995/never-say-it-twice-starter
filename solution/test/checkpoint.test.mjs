@@ -350,10 +350,16 @@ test('violations go through the batch: offered in the next session, Approve writ
     spawnSync(path.join(solution, 'bin', 'nsit'), args, { cwd: p.root, encoding: 'utf8', env: env({ CLAUDE_PLUGIN_DATA: p.data }) });
   assert.match(nsit('pending', 'list').stdout, /\[v1\] \d{4}-\d{2}-\d{2} commit src\/app\.js:1/);
   assert.match(nsit('list').stdout, /broken 1 time\(s\) \(1 on this machine only, not in the ledger yet\)/);
-  assert.match(nsit('pending', 'approve').stdout, /Wrote 1 violation\(s\) into the ledger history/);
+  const ledgerBefore = fs.readFileSync(path.join(p.root, '.claude/never-say-it-twice/ledger.json'), 'utf8');
+  assert.match(nsit('pending', 'approve').stdout, /Wrote 1 violation\(s\) into the project's rule history \(events\/\)/);
   const [r] = rulesOf(p);
   assert.equal(r.violations, 1);
-  assert.deepEqual(r.history.at(-1), { date: r.history.at(-1).date, event: 'violated', checkpoint: 'commit', where: 'src/app.js:1' });
+  assert.deepEqual(r.history.at(-1), { date: r.history.at(-1).date, event: 'violated', checkpoint: 'commit', where: 'src/app.js:1', fromEvent: true });
+  // Format 2 (P6): the rule's line doesn't change; the violation is one add-only event file.
+  assert.equal(fs.readFileSync(path.join(p.root, '.claude/never-say-it-twice/ledger.json'), 'utf8'), ledgerBefore);
+  const events = fs.readdirSync(path.join(p.root, '.claude/never-say-it-twice/events'));
+  assert.equal(events.length, 1);
+  assert.match(events[0], new RegExp(`^\\d{4}-\\d{2}-\\d{2}-${p.ids[0]}-violated-[0-9a-f]{6}\\.json$`));
   assert.equal(countOf(p), 0, 'moved, not copied: counted once');
   assert.equal(run(p, 'edit', { file_path: 'src/b.js', content: 'console.log(2)\n' }).permissionDecision, 'deny', 'still escalated');
 });

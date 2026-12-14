@@ -4,13 +4,16 @@ import fs from 'node:fs';
 import { projectRoot } from './git.mjs';
 import { loadLedger, activeRules } from './ledger.mjs';
 import { maskSensitive } from './redact.mjs';
-import { candidateSentences, extractionRequest, parseModelOutput, cleanDrafts } from './capture.mjs';
-import { NESTED_ENV, callModel, claudeArgs } from './model.mjs';
+import { candidateSentences, extractionRequest, parseModelOutput, cleanDrafts, EXTRACTION_SYSTEM_PROMPT } from './capture.mjs';
+import { NESTED_ENV, callModel as rawCall, claudeArgs as rawArgs } from './model.mjs';
 import { testingPromptReport } from './checkpoint.mjs';
 import { draftLessons, isBugReport, flagBug } from './lessons.mjs';
 import { markTurn, takeTurn, loadPending, addPending, markOffered, rewakeMessage, pendingContext } from './pending.mjs';
 
-export { NESTED_ENV, callModel, claudeArgs };
+export { NESTED_ENV };
+/** The model call for capture: the extraction prompt unless another one is given (lessons bring their own). */
+export const callModel = (request, env = process.env, opts = {}) => rawCall(request, env, { systemPrompt: EXTRACTION_SYSTEM_PROMPT, ...opts });
+export const claudeArgs = (env = process.env, systemPrompt = EXTRACTION_SYSTEM_PROMPT) => rawArgs(env, systemPrompt);
 
 const rootFor = (input, env) => projectRoot(input.cwd || env.CLAUDE_PROJECT_DIR || process.cwd());
 
@@ -43,7 +46,7 @@ export function onPrompt(input, env = process.env) {
   const pending = loadPending(dir, root);
   const sid = String(input.session_id).replace(/[^A-Za-z0-9_-]/g, '');
   const offerViolations = pending.violations.some((v) => v.sessionId !== sid);
-  const found = pending.stale.length || pending.revisits.length;
+  const found = pending.stale.length || pending.revisits.length || pending.branches.length || pending.merged.length;
   if ((pending.drafts.length || offerViolations || found) && !pending.offered[input.session_id]) {
     markOffered(dir, root, input.session_id);
     out.push(pendingContext(pending.drafts, pending.violations, pending));

@@ -25,9 +25,13 @@ export function ruleLine(rule) {
 /** Rough token count for budget reporting: about four characters per token. */
 export const estimateTokens = (s) => Math.ceil(s.length / 4);
 
+/** Sorted by id, like the ledger: the same rules always render to the same bytes, and two branches' additions
+ * land on different lines (design P11a). */
+export const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
 export function claudeBlock(rules) {
   if (!rules.length) return '';
-  return [START, `<!-- ${GENERATED_NOTE} -->`, '## Agreed project rules', '', ...rules.map(ruleLine), END].join('\n');
+  return [START, `<!-- ${GENERATED_NOTE} -->`, '## Agreed project rules', '', ...[...rules].sort(byId).map(ruleLine), END].join('\n');
 }
 
 /** Puts the block into CLAUDE.md content: replaces the old block, appends one, or removes it when empty. */
@@ -61,7 +65,7 @@ function slugFor(paths) {
 /** Groups path-scoped rules by their exact set of paths. Returns [{ file, paths, content }]. */
 export function scopedFiles(rules) {
   const groups = new Map();
-  for (const r of rules) {
+  for (const r of [...rules].sort(byId)) {
     const key = r.scope.paths.join('\n');
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(r);
@@ -80,7 +84,7 @@ export function scopedFiles(rules) {
       '',
     ].join('\n');
     return { file: `${slugFor(paths)}.md`, paths, content };
-  });
+  }).sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
 }
 
 function writeIfChanged(p, content) {

@@ -5,17 +5,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { projectRoot } from './git.mjs';
-import { loadLedger, ledgerPath } from './ledger.mjs';
+import { loadLedger, ledgerPath, activeRules } from './ledger.mjs';
 import { addViolations, localViolationCounts } from './pending.mjs';
 import {
   parseDiff, fileAsAdded, patternRules, commandRules, proseRules, editTimeRules, patternViolations,
   commandViolations, editAddedLines, classifyCommand, seedFrom, anchorsFor, violationKey, violationReport,
-  testingReport, denyOutput, inScope, isOwnFile, commandDir, commandRuleApplies,
+  testingReport, denyOutput, inScope, isOwnFile, isGeneratedLine, commandDir, commandRuleApplies,
 } from './checks.mjs';
 import { proseReview } from './review.mjs';
-import { hasPathAnchors, checkAnchors, repointFor, repointRule } from './anchors.mjs';
+import { hasPathAnchors, checkAnchors, repointFor, repointRule, attachAnchors } from './anchors.mjs';
 import { openRepo } from './repo.mjs';
-import { addItems, missingLabel } from './pending.mjs';
+import { addItems, missingLabel, updateItem, projectKey } from './pending.mjs';
+import { scanBranches, checkBranches, prSummary, changedRules, PR_SUMMARY_TITLE } from './branches.mjs';
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MAX_UNTRACKED_BYTES = 512 * 1024;
@@ -172,6 +173,8 @@ export function bashFilter(ledger, seed) {
   else if (proseRules(ledger).length) alts.push(PUSH_RE);
   // Commits and pushes that move or delete files a rule names are worth a stale check (D17).
   if (!checks && hasPathAnchors(ledger)) alts.push(...(alts.includes(PUSH_RE) ? [] : [PUSH_RE]), COMMIT_RE);
+  // Any push or PR may share rules other pending branches add too (P10), and a PR gets the rule summary (P5).
+  if (activeRules(ledger).length && !alts.includes(PUSH_RE)) alts.push(PUSH_RE);
   const words = [];
   for (const r of commandRules(ledger)) {
     const a = anchorsFor(r.check.pattern);
@@ -242,7 +245,14 @@ function context(input, env) {
   const root = env.NSIT_ROOT || projectRoot(cwd);
   if (!fs.existsSync(ledgerPath(root))) return null;
   const dir = env.CLAUDE_PLUGIN_DATA || null;
-  const ledger = withLocalCounts(loadLedger(root), dir, root);
+  let loaded;
+  try {
+    loaded = loadLedger(root);
+  } catch {
+    return null; // unreadable, or newer than this plugin (session start says "update the plugin"): fail open
+  }
+  attachAnchors(loaded, { dir, root }); // from this machine's cache only: no git call here
+  const ledger = withLocalCounts(loaded, dir, root);
   const seed = loadSeed(dir, root);
   refreshFastCache(dir, root, ledger, seed);
   return { cwd, root, ledger, dir, seed };
@@ -279,13 +289,24 @@ export function onBash(input, env = process.env, opts = {}) {
   const kind = classifyCommand(command, ctx.seed);
   const pushing = kind.push || kind.pr;
   if (!pushing && !kind.commit && !kind.test) return '';
+  let branchNote = '';
+  if (pushing) {
+    let found = {};
+    try {
+      found = branchCheckpoint(ctx, input, kind, command, env, opts);
+    } catch {
+      found = {}; // fail open
+    }
+    if (found.deny) return found.deny;
+    branchNote = found.note || '';
+  }
   const anchored = (pushing || kind.commit) && hasPathAnchors(ctx.ledger);
   const pattern = patternRules(ctx.ledger);
   const prose = proseRules(ctx.ledger);
   const checks = pattern.length || (pushing && prose.length);
-  if (!checks && !anchored) return '';
+  if (!checks && !anchored) return branchNote ? contextOutput(branchNote) : '';
   const repo = repoFor(ctx.cwd, ctx.root);
-  if (!repo) return '';
+  if (!repo) return branchNote ? contextOutput(branchNote) : '';
 
   let note = '';
   if (anchored) {
@@ -296,7 +317,89 @@ export function onBash(input, env = process.env, opts = {}) {
     }
   }
   const verdict = checks ? checkBash(ctx, input, kind, repo, opts, env) : '';
-  return verdict || (note ? contextOutput(note) : '');
+  const notes = [branchNote, note].filter(Boolean).join('\n');
+  return verdict || (notes ? contextOutput(notes) : '');
+}
+
+// ---- Other pending branches at push / PR (P5, P8, P10) --------------------------------------------------
+
+/** Does a `gh pr create` command already carry the rule summary in its body (or its --body-file)? */
+function bodyHasSummary(command, cwd) {
+  if (command.includes(PR_SUMMARY_TITLE)) return true;
+  const m = /(?:--body-file|-F)[ =]+("([^"]+)"|'([^']+)'|(\S+))/.exec(command);
+  const file = m && (m[2] || m[3] || m[4]);
+  if (!file || file === '-') return false;
+  return readOr(path.resolve(cwd, file), '').includes(PR_SUMMARY_TITLE);
+}
+
+/**
+ * At a push or PR: only when this branch adds, changes or retires rules. Fetches, compares with every other
+ * pending branch (a model judges the similar pairs), and
+ *   - blocks on a contradiction until the user picks use theirs / merge / keep both / drop mine;
+ *   - notes a duplicate once (it waits in the batch; Approve uses theirs);
+ *   - at `gh pr create`, asks once for the rule summary in the PR description.
+ * Returns { deny } or { note } or {}.
+ */
+export function branchCheckpoint(ctx, input, kind, command, env = process.env, opts = {}) {
+  if (env.NSIT_NO_BRANCHES) return {};
+  const quick = scanBranches(ctx.root, { dir: ctx.dir, env, mineOnly: true });
+  if (!quick) return {};
+  const mine = quick.mine.changes;
+  if (!mine.added.length && !mine.changed.length && !mine.retired.length) return {};
+  const notes = [];
+  if (changedRules(mine).length) {
+    const r = checkBranches(ctx.root, { dir: ctx.dir, env, fetch: true, useModel: true, model: opts.branchModel || opts.model || null });
+    if (r.contradictions.length) return { deny: denyOutput(contradictionReport(r.contradictions)) };
+    const fresh = r.duplicates.filter((d) => !d.noted);
+    for (const d of fresh) updateItem(ctx.dir, ctx.root, d.id, { noted: true });
+    if (fresh.length) notes.push(duplicateNote(fresh));
+  }
+  if (kind.pr && !bodyHasSummary(command, ctx.cwd)) {
+    const asked = ctx.dir ? path.join(ctx.dir, 'pr-summary', `${projectKey(ctx.root)}.json`) : null;
+    let before = null;
+    try {
+      before = asked && JSON.parse(fs.readFileSync(asked, 'utf8')).head;
+    } catch {
+      before = null;
+    }
+    if (before !== quick.head) {
+      const summary = prSummary(ctx.root, { dir: ctx.dir, env });
+      if (summary) {
+        if (asked) writeFile(asked, JSON.stringify({ head: quick.head }));
+        return {
+          deny: denyOutput(
+            'never-say-it-twice: this branch changes the project\'s agreed rules, and the PR is how the team approves them. ' +
+              'Put this section in the PR description (--body), then run `gh pr create` again:\n\n' + summary.trim()
+          ),
+        };
+      }
+    }
+  }
+  return { note: notes.join('\n') };
+}
+
+const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+
+/** The deny reason for contradictions with other pending branches: both rules and the four choices. */
+export function contradictionReport(items) {
+  const lines = ['never-say-it-twice blocked this push: a rule this branch adds contradicts one another pending branch adds.'];
+  for (const i of items.slice(0, 3)) {
+    lines.push(`- yours [${i.mine.id}] "${clip(i.mine.text, 120)}"`, `  vs [${i.theirs.id}] "${clip(i.theirs.text, 120)}" on ${i.branch}${i.reason ? ` (${clip(i.reason, 90)})` : ''}`);
+  }
+  const id = items[0].id;
+  lines.push(
+    `Ask the user to choose, commit the rule change, then push again: use theirs \`nsit pending theirs ${id}\` | one wording \`nsit pending merge ${id} --text "…"\` | keep both \`nsit pending both ${id}\` | drop yours \`nsit pending drop ${id}\`. No override.`
+  );
+  return lines.join('\n');
+}
+
+/** The one-time note for duplicates: they wait in the batch, Approve uses theirs. */
+export function duplicateNote(items) {
+  const lines = items.slice(0, 3).map(
+    (i) => `never-say-it-twice: your rule ${i.mine.id} "${clip(i.mine.text, 70)}" ${i.kind === 'same' ? 'is the same as' : 'overlaps'} ${i.theirs.id} on ${i.branch}. It waits in the batch as ${i.id}.`
+  );
+  lines.push('After this task, offer: use theirs (default: both PRs then add the identical entry) / merge into one wording / keep both / drop mine. `nsit pending approve <id>` uses theirs; `nsit pending merge|both|drop <id>` for the rest. Then commit and push the rule change.');
+  return lines.join('\n');
 }
 
 /** PreToolUse output that lets the call run and adds a short note for Claude. */
@@ -391,7 +494,7 @@ function checkBash(ctx, input, kind, repo, opts, env) {
     checkpoint = 'test';
     added = workingAdded(repo.top);
   }
-  added = withPrefix(repo.prefix, added).filter((a) => !isOwnFile(a.file));
+  added = withPrefix(repo.prefix, added).filter((a) => !isOwnFile(a.file) && !isGeneratedLine(a));
   if (!added.length) return '';
 
   const v = patternViolations(pattern, added);

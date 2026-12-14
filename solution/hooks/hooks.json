@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, check them at commit, push, PR and local testing, at session start expire rules whose end condition is met and flag rules that went stale, and turn failed commands and bug fixes into lessons.",
+  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, check them at commit, push, PR and local testing, at session start expire rules whose end condition is met and flag rules that went stale, turn failed commands and bug fixes into lessons, catch rules other pending branches add too before merge, and merge the rule files when git stops on them.",
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session.sh\"", "timeout": 10 }] }
