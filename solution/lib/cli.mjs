@@ -13,10 +13,16 @@
 //   nsit pending keep <d1>                        a revisited rule is still valid: keep it, no more reminder
 //   nsit check [--staged]                         run the scripted checks on the uncommitted (or staged) changes
 //   nsit sweep                                    run the session-start checks now: expiry, revisit dates, stale rules
+//   nsit rules-page [--open]                      the visual rules page: one local HTML file, no network (outside the project)
+//   nsit export-checks [--ci] [--apply]           preview (then write) a check script + pre-commit hook that work without Claude
+//   nsit export-checks --remove                   take never-say-it-twice's part out of the pre-commit hook
 // Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data, 3 `check` found a violation.
 import fs from 'node:fs';
+import path from 'node:path';
 import { projectRoot, gitInfo } from './git.mjs';
-import { loadLedger, saveLedger, addRule, forgetRule, expireRule, activeRules, ledgerPath, originLabel, LEDGER_REL } from './ledger.mjs';
+import {
+  loadLedger, saveLedger, addRule, forgetRule, expireRule, activeRules, ledgerPath, originLabel, sessionFromEnv, LEDGER_REL,
+} from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
 import {
@@ -28,6 +34,8 @@ import { recordAnchors, repointRule } from './anchors.mjs';
 import { sweep } from './session.mjs';
 import { patternRules, patternViolations, violationReport, isOwnFile } from './checks.mjs';
 import { stagedAdded, workingAdded } from './checkpoint.mjs';
+import { buildPage, writePage, openFile } from './page.mjs';
+import { exportPlan, describePlan, applyPlan, removeHook, CHECK_SCRIPT_REL } from './export.mjs';
 
 const STALE_NOTE =
   'CLAUDE.md and .claude/rules/never-say-it-twice/ are regenerated and up to date; ' +
@@ -110,7 +118,7 @@ function cmdAdd(root, flags) {
     throw new Error('nsit add needs the rule as JSON, on stdin or with --json');
   }
   const ledger = loadLedger(root);
-  const rule = addRule(ledger, input, { git: gitInfo(root) });
+  const rule = addRule(ledger, input, { git: { ...gitInfo(root), session: sessionFromEnv() } });
   const replaced = (input.replaces || []).map((id) => ledger.rules.find((r) => r.id === id));
   if (flags['dry-run']) {
     console.log(`Would remember: ${ruleLine(rule).replace(/ \[r[0-9a-f]+\]$/, '')}`);
@@ -129,6 +137,7 @@ function cmdAdd(root, flags) {
 }
 
 function cmdList(root, flags) {
+  if (flags.open) return cmdRulesPage(root, flags);
   const ledger = loadLedger(root);
   const local = localViolationCounts(dataDir({ root }), root);
   const rules = flags.all ? ledger.rules : activeRules(ledger);
@@ -231,7 +240,7 @@ function applyChoice(ledger, item, action, { git, repo, input = null, map = null
     else if (item.suggestion) draft = item.suggestion.rule;
     else throw new Error(`No rewrite drafted for ${item.id}: pass the new rule as JSON (--json or stdin)`);
   } else throw new Error(`Unknown choice ${action}`);
-  const added = addRule(ledger, { ...draft, replaces: [rule.id], role: 'user', via: kindWord }, { git });
+  const added = addRule(ledger, { ...draft, replaces: [rule.id], role: 'user', via: kindWord }, { git: { ...git, session: sessionFromEnv() } });
   added.anchors = recordAnchors(repo, added);
   return [`🔁 Replaced [${rule.id}] with [${added.id}] for ${scopeLabel(added)}: ${added.text}`];
 }
@@ -354,7 +363,8 @@ function cmdPending(root, positional, flags) {
         // Lessons (D18) keep their role (failed-command, bug-fix) and, for a bug, the fix commit and branch as origin.
         const lesson = d.lesson ? { role: d.role || 'failed-command', via: 'lesson' } : { role: 'user', via: 'capture' };
         const origin = d.ref && d.ref.commit ? { branch: d.ref.branch || null, commit: d.ref.commit, ticket: d.ref.ticket || git.ticket || null } : git;
-        const rule = addRule(ledger, { ...d, replaces, ...lesson }, { git: origin });
+        // The session the rule was captured in (the draft's), else the one approving it.
+        const rule = addRule(ledger, { ...d, replaces, ...lesson }, { git: { ...origin, session: sessionFromEnv() } });
         rule.anchors = recordAnchors(repo, rule);
         saved.push({ draft: d, rule, replaced: replaces.map((id) => ledger.rules.find((r) => r.id === id)) });
       } catch (err) {
@@ -450,9 +460,54 @@ function cmdCheck(root, flags) {
   process.exitCode = 3;
 }
 
+/** The visual page (D14): written outside the project, opened in the browser when asked. */
+async function cmdRulesPage(root, flags) {
+  const ledger = loadLedger(root);
+  const dir = dataDir({ root });
+  const pending = dir ? loadPending(dir, root) : {};
+  const html = buildPage(ledger, { local: localViolationCounts(dir, root), pending, project: path.basename(root) });
+  const file = writePage(root, html, dir);
+  const n = activeRules(ledger).length;
+  if (flags.open && (await openFile(file))) {
+    console.log(`Opened the rules page in your browser (${n} rule(s) in force): ${file}`);
+  } else {
+    console.log(`${flags.open ? 'Could not open a browser. ' : ''}Rules page (${n} rule(s) in force): ${file}`);
+  }
+  console.log('It is a local file: no network calls, nothing written into the project.');
+}
+
+/** Checks that work without Claude (D2 extension): preview by default, write only with --apply. */
+function cmdExportChecks(root, flags) {
+  if (flags.remove) {
+    const r = removeHook(root);
+    if (r.action === 'none') console.log('No never-say-it-twice part in the pre-commit hook; nothing changed.');
+    else console.log(r.action === 'deleted' ? `Removed the pre-commit hook ${r.file} (it only ran our check).` : `Took our part out of ${r.file}; the rest of your hook is unchanged.`);
+    console.log(`${CHECK_SCRIPT_REL} is left in place; delete it if you no longer want it.`);
+    return;
+  }
+  const plan = exportPlan(root, { ci: Boolean(flags.ci) });
+  if (flags.apply) {
+    applyPlan(root, plan);
+    for (const l of describePlan(plan, root, { applied: true })) console.log(l);
+    const toCommit = [plan.script, plan.ci].filter((f) => f && ['create', 'update'].includes(f.action)).map((f) => f.rel);
+    if (toCommit.length) {
+      console.log(`\nCommit ${toCommit.join(' and ')} so teammates get ${toCommit.length > 1 ? 'them' : 'it'}.`);
+      console.log(`Git doesn't share hooks: a teammate without the plugin adds \`node ${CHECK_SCRIPT_REL} || exit 1\` to their pre-commit hook${plan.ci ? '' : ', or you add a pull-request check with --ci'}.`);
+    }
+    if (plan.hook.action === 'refuse' || plan.script.action === 'refuse') process.exitCode = 1;
+    return;
+  }
+  for (const l of describePlan(plan, root)) console.log(l);
+}
+
 function cmdRender(root) {
   const summary = renderAll(root, loadLedger(root));
   console.log(budgetLine(summary));
+}
+
+function fail(err) {
+  console.error(err.message);
+  process.exitCode = err instanceof SensitiveContentError ? 2 : 1;
 }
 
 export function main(argv) {
@@ -460,24 +515,31 @@ export function main(argv) {
   const { flags, positional } = parseArgs(rest);
   const root = projectRoot();
   try {
-    switch (command) {
-      case 'add': return cmdAdd(root, flags);
-      case 'list': return cmdList(root, flags);
-      case 'forget': return cmdForget(root, positional, flags);
-      case 'render': return cmdRender(root);
-      case 'pending': return cmdPending(root, positional, flags);
-      case 'check': return cmdCheck(root, flags);
-      case 'sweep': return cmdSweep(root);
-      case 'where':
-        console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
-        return;
-      default:
-        console.log(USAGE);
-        process.exitCode = !command || ['help', '--help', '-h'].includes(command) ? 0 : 1;
-    }
+    const result = dispatch(command, root, flags, positional);
+    if (result && typeof result.then === 'function') return result.catch(fail);
+    return result;
   } catch (err) {
-    console.error(err.message);
-    process.exitCode = err instanceof SensitiveContentError ? 2 : 1;
+    fail(err);
+  }
+}
+
+function dispatch(command, root, flags, positional) {
+  switch (command) {
+    case 'add': return cmdAdd(root, flags);
+    case 'list': return cmdList(root, flags);
+    case 'forget': return cmdForget(root, positional, flags);
+    case 'render': return cmdRender(root);
+    case 'pending': return cmdPending(root, positional, flags);
+    case 'check': return cmdCheck(root, flags);
+    case 'sweep': return cmdSweep(root);
+    case 'rules-page': return cmdRulesPage(root, flags);
+    case 'export-checks': return cmdExportChecks(root, flags);
+    case 'where':
+      console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
+      return;
+    default:
+      console.log(USAGE);
+      process.exitCode = !command || ['help', '--help', '-h'].includes(command) ? 0 : 1;
   }
 }
 
