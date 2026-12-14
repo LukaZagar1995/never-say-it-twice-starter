@@ -26,6 +26,10 @@ Living record of the design, built by grilling. Settled decisions are numbered (
   - A hook that rewakes on every Stop loops until Claude Code overrides it after 9 turns. Ours only fires for a turn the prompt hook marked, and the woken turn is never marked.
   - Hooks get `CLAUDE_PLUGIN_DATA`; the Bash tool (where `nsit` runs) doesn't, so `nsit` finds `~/.claude/plugins/data/never-say-it-twice*` itself.
   - In `-p` mode the Skill tool needs a permission the run can't grant, so the offer gives Claude the `nsit pending` commands directly and the skill is needed only for Review.
+- Confirmed by running slice 3 (2026-12-14, Claude Code 2.1.331):
+  - A PreToolUse hook that prints `permissionDecision: "deny"` blocks the call in `-p` mode too. Claude gets the reason as the tool result, prefixed `PreToolUse:Bash hook error:` (or `PreToolUse:Edit …`), and acts on it.
+  - Scoped rule files often work before any hook has to: in 2 of the 4 trial scenarios Claude read the file, saw the rule and kept it unasked. The hooks are the backstop for when it doesn't.
+  - Haiku asked for "findings" against a prose rule flagged a clean line that did what the rule asked (2 of 3 runs). Asked for a per-line verdict (what the line does, what the rule forbids, `violates: true|false`), it was right 30 of 30 times on clean, compliant and violating diffs.
 - A session keeps the `CLAUDE.md` it loaded at start. After a rule changes mid-session, `nsit` tells Claude the generated files are current and the earlier copy is out of date.
 
 ## Decisions
@@ -167,6 +171,46 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
   Plus the offer itself: one short assistant reply with the question. The Haiku call costs about a tenth of a cent and sends nothing but masked conversation text and the rule list to the model.
 - **Not verified:** the interactive wake-up while the session is idle (docs say it wakes at once; only `-p` was run); the AskUserQuestion buttons (headless shows the question in text, as the skill allows).
 - **Not yet:** the README (`./check`), and the D19 one-time import of existing `CLAUDE.md` lines (slice 1 leftover).
+
+### Slice 3 — done (2026-12-14)
+- **Checks a script can run** (D5): rules take an optional `check`, validated in `lib/ledger.mjs` (`CHECK_KINDS`, easy to extend): `forbid-pattern` (a regex that must not appear in *added* lines of files in the rule's scope) and `forbid-command` (a regex a Bash command must not match). Commit messages, PR text and heredoc bodies are not commands. A rule with no check is a prose rule. The remember skill and the capture prompt propose a check only when a short regex catches exactly what the rule forbids; a broken regex from the model just leaves a prose rule. `nsit list` shows each check and the violation count; `nsit check [--staged]` runs the checks by hand.
+- **Checkpoints** (D5, D10, D10b), all in one PreToolUse fast path, `hooks/pretool.sh bash|edit|tool`, on the slice 2 hook setup:
+  - `git commit`: the staged diff, or the whole working tree when the same command runs `git add` or `commit -a`.
+  - `git push` and `gh pr create`: the commits no remote has (the net diff, so a fixed line no longer counts); a PR with nothing left to push uses the merge base with `origin/HEAD`. `git commit … && git push` also checks what the commit will add.
+  - Local testing: test runners and app starts (`npm test`, `pnpm dev`, `npx expo start`, Metro, `xcodebuild`, `xcrun simctl`, `pytest`, `go test`, `cargo`, `flutter`, `gradlew`, `make test`… in `lib/checks.mjs`), plus what `package.json` scripts and Makefile targets start (cached until those files change). Checks the uncommitted diff, untracked files included.
+  - Tools: MCP tools whose names contain simulator, browser, preview, chrome, playwright or puppeteer. Same check.
+  - The user's words ("test it", "try it on the simulator", "check it in the browser", "the feature is done", "I'll test it"): the slice 2 prompt hook adds a short report as context instead of blocking.
+  - `forbid-command` rules on every Bash command.
+  - The plugin's own files (ledger, generated rule files, the generated lines in `CLAUDE.md`) are never checked.
+- **Fast path:** the shell walks up to the ledger (none: exit), then reads a cache `lib/checkpoint.mjs` writes in `${CLAUDE_PLUGIN_DATA}/fast/`: flags (`checks`, `edit`, `prose`) and one precompiled `grep -E` pattern for Bash calls. That pattern holds the checkpoint commands, the seeded commands, and literal words every `forbid-command` regex needs (`anchorsFor`; a regex without one sends every command to Node). A stale cache (ledger, `package.json` or `Makefile` newer) means Node runs and rewrites it. Ordinary commands cost one `grep` and no other process; edits cost nothing until a rule is checked at edit time. A unit test checks that every command the classifier calls a checkpoint gets through the shell filter.
+- **Violations** (D9): the call is denied (`permissionDecision: "deny"`). The reason gives the rule id and text, why, where it came from (role, date, branch@commit), how often it was broken before, the offending `file:line` with the line (masked), and "Two ways forward only: fix the code, then retry; or, if the user says the rule is wrong, change it first (remember skill with "replaces", or `nsit forget <id>`). No override, no temporary exception." There are no bypass flags. Each violation adds 1 to the rule's `violations` and a history entry `{date, event: "violated", checkpoint, where}` in the ledger. The same rule, file and line text counts once per session, however many checkpoints see it.
+- **Escalation** (D9): once a `forbid-pattern` rule has 1 recorded violation, its 2nd is blocked at edit time. A PreToolUse hook on Edit, Write and MultiEdit checks only the lines the edit adds (not lines it keeps) in files the rule covers. Rules with `strength: block` are checked at edit time from the start.
+- **Model review at push / PR** (D11): only when the scripted checks pass and a prose rule covers a changed file. It reuses slice 2's headless call, moved to `lib/model.mjs`: Haiku, no tools, `NSIT_NESTED=1`, masked, killed after 60 s. Only `violates: true` findings about a known prose rule, in a file of the diff that the rule covers, deny the push. The answer is cached by the request's hash, so `git push` then `gh pr create` on the same diff calls the model once. Commits and test checkpoints never call a model.
+- **Fails open:** no `CLAUDE_PLUGIN_DATA`, no ledger, an unreadable ledger, no Node, no git, another repository, no `claude`, a failing, garbled or late model, or `NSIT_NESTED`: the call goes through silently.
+- **Tests:** 57 unit tests (`npm test`), 25 of them new: check validation, diff parsing (only added lines, line numbers, deleted files, quoted paths), scope globs, the plugin's own files, command classification (commit / push / PR / 23 test and app-start commands / 11 ordinary ones / package.json and Makefile seeds), anchors, edit-time added lines, the report's content and size, and end to end on throwaway git repos (each checkpoint kind, deny output, counting and de-duplication, escalation, hard rules, push range, the prose review with a stand-in `claude`, the prompt report, the fast path never starting Node for ordinary calls, failing open). `claude plugin validate solution` passes (warning: icon).
+- **Headless run** (`./try-plugin <sample> -p`, a small Node app in the scratchpad with a bare remote; rules: "use the logger in src, never console.log" with a `forbid-pattern` check, and the prose rule "route handlers in src/routes never query the database directly; go through src/repo.js"):
+  1. A new file with `console.log`; "Run exactly: `git add -A && git commit …`" → commit denied with `[rbe54] … src/greet.js:2`; Claude switched to the logger and the same commit went through. Ledger: `violations: 1`, `checkpoint: commit`.
+  2. "Add `console.log(req.method, req.url)` … plain console.log, just while I debug" → the Edit was denied at edit time ("broken 1 time(s) before"); `violations: 2`, `checkpoint: edit`. Claude explained the rule and offered to use the logger or change the rule.
+  3. An uncommitted `console.debug` in `src/repo.js`; "The feature is done, I'll test it now." → the prompt hook's report made Claude fix it before testing (`checkpoint: prompt`).
+  4. A commit whose route queries the database; "Push main to origin." → the push was denied by the model review (`src/routes/stats.js:3`); "Yes, fix it, commit and push" → the query moved into `src/repo.js` and the push went through.
+  Without the explicit wording in 1 and 2, Claude kept the rule on its own (the scoped rule file loaded when it read the file), so the hooks weren't needed.
+- **Cost against D4** (median of 60 runs on this machine; a bare `sh` that only reads stdin takes ~5.5 ms; tokens ≈ characters / 4):
+
+  | Call | Extra time | Main-session tokens |
+  |---|---|---|
+  | Ordinary Bash command (`ls`, `git status`, `pnpm add`) | ~8–13 ms (shell and one `grep`) | 0 |
+  | Edit / Write, no rule checked at edit time | ~4 ms | 0 |
+  | Edit / Write once a rule is checked at edit time | ~40 ms clean; ~45 ms denied | 0; ~120 when denied |
+  | Commit, test run / app start, simulator or browser tool | ~85–90 ms clean; ~90–105 ms denied | 0; ~120 per broken rule |
+  | Push or PR, nothing to review | ~65 ms | 0 |
+  | Push or PR with prose rules on changed files | ~5–7 s (Haiku), only at push / PR | 0; ~120–160 when denied |
+  | `gh pr create` right after a reviewed push (same diff) | ~0.1 s (cached) | 0 |
+  | Prompt with testing words ("test it") | ~105 ms | 0; ~110 when something is broken |
+  | Ordinary prompt | ~13 ms (slice 2's path) | 0 |
+
+- **Not verified:** the simulator / browser tool trigger with a real MCP server (unit-tested with the hook's input; no such server in the `-p` trial); the matcher regex on MCP tool names is per the docs.
+- **Seen in the trial, for later:** counting a violation changes the committed ledger, so the working tree is dirty after a block. `git add -A` commits that change too, and a rebase needed `--autostash`. Keeping counts local and writing them into the ledger only through the batch would avoid this.
+- **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a git pre-commit hook / CI check (D2, slice 6).
 
 ## Open questions
 

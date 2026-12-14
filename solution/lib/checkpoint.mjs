@@ -1,0 +1,391 @@
+// Checkpoints (design D5, D9, D10, D10b, D11): the PreToolUse and prompt-time logic behind hooks/pretool.sh.
+// Every check is scripted against the diff; only push / PR adds a model review of prose rules. Everything
+// fails open: no git, no ledger, an error or a timeout means the action goes through untouched.
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { projectRoot } from './git.mjs';
+import { loadLedger, saveLedger, ledgerPath } from './ledger.mjs';
+import {
+  parseDiff, fileAsAdded, patternRules, commandRules, proseRules, editTimeRules, patternViolations,
+  commandViolations, editAddedLines, classifyCommand, seedFrom, anchorsFor, violationKey, violationReport,
+  testingReport, denyOutput, inScope, isOwnFile,
+} from './checks.mjs';
+import { proseReview } from './review.mjs';
+
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const MAX_UNTRACKED_BYTES = 512 * 1024;
+
+function git(args, cwd) {
+  try {
+    return execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024 * 1024,
+      timeout: 15_000,
+    });
+  } catch {
+    return null;
+  }
+}
+
+const DIFF = ['-c', 'core.quotePath=false', 'diff', '--no-color', '--no-ext-diff', '-U0'];
+
+/** Git's top level for cwd and the prefix that turns its paths into paths relative to the ledger's root. */
+function repoFor(cwd, root) {
+  const top = (git(['rev-parse', '--show-toplevel'], cwd) || '').trim();
+  if (!top) return null;
+  let rel;
+  try {
+    rel = path.relative(fs.realpathSync(root), fs.realpathSync(top));
+  } catch {
+    return null;
+  }
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null; // another repository: not ours to check
+  return { top, prefix: rel ? rel.split(path.sep).join('/') + '/' : '' };
+}
+
+const withPrefix = (prefix, added) => (prefix ? added.map((a) => ({ ...a, file: prefix + a.file })) : added);
+const hasHead = (top) => git(['rev-parse', '--verify', '-q', 'HEAD'], top) !== null;
+
+function untrackedAdded(top) {
+  const out = [];
+  const list = git(['ls-files', '--others', '--exclude-standard', '-z'], top);
+  for (const file of (list || '').split('\0').filter(Boolean).slice(0, 500)) {
+    try {
+      const p = path.join(top, file);
+      if (fs.statSync(p).size > MAX_UNTRACKED_BYTES) continue;
+      out.push(...fileAsAdded(file, fs.readFileSync(p, 'utf8')));
+    } catch {
+      /* unreadable: skip */
+    }
+  }
+  return out;
+}
+
+/** Added lines of the staged changes (what `git commit` will record). */
+export function stagedAdded(top) {
+  return parseDiff(git([...DIFF, '--cached', hasHead(top) ? 'HEAD' : EMPTY_TREE], top));
+}
+
+/** Added lines of every uncommitted change: tracked files against HEAD, plus untracked files. */
+export function workingAdded(top, base = null) {
+  return [...parseDiff(git([...DIFF, base || (hasHead(top) ? 'HEAD' : EMPTY_TREE)], top)), ...untrackedAdded(top)];
+}
+
+/**
+ * Where the commits not yet pushed start: the parent of the oldest commit no remote has. For a pull request
+ * with nothing left to push, the merge base with the remote's default branch. Null: nothing to check.
+ */
+export function pushBase(top, { pr = false } = {}) {
+  const unpushed = (git(['rev-list', '--topo-order', 'HEAD', '--not', '--remotes'], top) || '').split('\n').filter(Boolean);
+  if (unpushed.length) {
+    const oldest = unpushed[unpushed.length - 1];
+    const parent = git(['rev-parse', '--verify', '-q', `${oldest}^`], top);
+    return parent ? parent.trim() : EMPTY_TREE;
+  }
+  if (!pr) return null;
+  const def = (git(['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'], top) || '').trim() || 'origin/main';
+  const mb = git(['merge-base', 'HEAD', def], top);
+  const head = git(['rev-parse', 'HEAD'], top);
+  return mb && head && mb.trim() !== head.trim() ? mb.trim() : null;
+}
+
+// ---- Seed and the shell fast path's cache ---------------------------------------------------------------
+
+/** The file name the shell fast path uses for this project: the root path with every other byte as "_". */
+export function fastKey(root) {
+  return [...Buffer.from(String(root))].map((b) => (/[A-Za-z0-9]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : '_')).join('');
+}
+
+const readOr = (p, fallback = null) => {
+  try {
+    return fs.readFileSync(p, 'utf8');
+  } catch {
+    return fallback;
+  }
+};
+const mtime = (p) => {
+  try {
+    return fs.statSync(p).mtimeMs;
+  } catch {
+    return 0;
+  }
+};
+
+/** What starts the app or its tests, from package.json and Makefile, cached until either file changes. */
+export function loadSeed(dir, root) {
+  const files = ['package.json', 'Makefile'].map((f) => path.join(root, f));
+  const stamp = files.map(mtime).join(',');
+  const cache = dir ? path.join(dir, 'fast', `${fastKey(root)}.seed.json`) : null;
+  if (cache) {
+    try {
+      const c = JSON.parse(fs.readFileSync(cache, 'utf8'));
+      if (c.stamp === stamp) return c.seed;
+    } catch {
+      /* no cache yet */
+    }
+  }
+  const seed = seedFrom({ packageJson: readOr(files[0]), makefile: readOr(files[1]) });
+  if (cache) writeFile(cache, JSON.stringify({ stamp, seed }));
+  return seed;
+}
+
+function writeFile(p, content) {
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, content, { mode: 0o600 });
+    fs.renameSync(tmp, p);
+  } catch {
+    /* fail open: the fast path just keeps calling Node */
+  }
+}
+
+// Bash commands that may be a checkpoint. Coarse on purpose: lib/checks.mjs decides precisely. A unit test
+// checks every command the classifier calls a checkpoint gets through. Inside the JSON command string, so the
+// boundaries are "not a word character" (the string's quotes count).
+const PUSH_RE = 'git[^"]*push|gh[^"]*pr';
+const CHECKPOINT_RE = 'git[^"]*commit|(npm|pnpm|yarn|bun)[[:space:]]+(test|t|tst|start|dev|it|run|run-script|exec|dlx|x)([^a-z0-9_-])';
+// Runner names as whole words: at the start of the command or after a non-word character.
+const RUNNERS_RE =
+  '(bunx|npx|deno|pytest|py\\.test|unittest|tox|nox|go|cargo|xcodebuild|xcrun|simctl|simulator|flutter|' +
+  'expo|react-native|metro|jest|vitest|mocha|ava|karma|playwright|cypress|detox|maestro|wdio|rspec|rake|rails|' +
+  'bundle|make|gradle|gradlew|mvn|mvnw|swift|dotnet|mix|phpunit|ctest|uvicorn|gunicorn|flask|manage\\.py|' +
+  'http\\.server|vite|next|nuxt|nuxi|remix|astro|ng|storybook|start-storybook|webpack-dev-server|nodemon|' +
+  'ts-node-dev|turbo|nx|sh|bash|zsh|eval)([^a-z0-9_-])';
+const IN_COMMAND = '"command" *: *"([^"\\\\]|\\\\.)*';
+const IN_COMMAND_AT_WORD = '"command" *: *"(([^"\\\\]|\\\\.)*[^a-z0-9_.-])?';
+const ereLiteral = (s) => s.replace(/[.[\]()*+?{}|^$\\]/g, '\\$&');
+
+/** The one ERE hooks/pretool.sh greps a Bash call's input with, or '' when no command can matter. */
+export function bashFilter(ledger, seed) {
+  const alts = [];
+  const checks = patternRules(ledger).length > 0;
+  if (checks) alts.push(PUSH_RE, CHECKPOINT_RE);
+  else if (proseRules(ledger).length) alts.push(PUSH_RE);
+  const words = [];
+  for (const r of commandRules(ledger)) {
+    const a = anchorsFor(r.check.pattern);
+    if (!a) return '"command"'; // a forbid-command rule with no literal word: every command goes to Node
+    words.push(...a);
+  }
+  if (checks) words.push(...(seed.direct || []));
+  for (const w of new Set(words)) if (w && !/["\\\n]/.test(w)) alts.push(ereLiteral(w));
+  const parts = [];
+  if (alts.length) parts.push(`${IN_COMMAND}(${alts.join('|')})`);
+  if (checks) parts.push(`${IN_COMMAND_AT_WORD}${RUNNERS_RE}`);
+  return parts.join('|');
+}
+
+/**
+ * Writes what hooks/pretool.sh needs to skip Node for most tool calls:
+ *   <key>.bash   one ERE for Bash calls (see bashFilter); empty when no command can matter
+ *   <key>.flags  words: checks (forbid-pattern rules exist), edit (some are checked at edit time),
+ *                prose (rules only the push review can check). Written last: the shell's freshness stamp.
+ */
+export function refreshFastCache(dir, root, ledger, seed) {
+  if (!dir) return;
+  const flags = [];
+  if (patternRules(ledger).length) flags.push('checks');
+  if (editTimeRules(ledger).length) flags.push('edit');
+  if (proseRules(ledger).length) flags.push('prose');
+  if (commandRules(ledger).length) flags.push('cmd');
+  const base = path.join(dir, 'fast', fastKey(root));
+  const re = bashFilter(ledger, seed);
+  writeFile(`${base}.bash`, re ? re + '\n' : '');
+  writeFile(`${base}.flags`, (flags.join(' ') || 'none') + '\n');
+}
+
+// ---- Counting violations --------------------------------------------------------------------------------
+
+function seenPath(dir, sessionId) {
+  const sid = String(sessionId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+  return dir && sid ? path.join(dir, 'seen', `${sid}.json`) : null;
+}
+
+/**
+ * Counts each violation once (same rule, file and line text: once per session) in the ledger: the rule's
+ * `violations` counter plus a history entry with the date, the checkpoint and where (D9).
+ * Returns the violations with each rule's count as it was before, for the report.
+ */
+export function recordViolations(root, violations, { checkpoint, dir, sessionId, now = new Date() }) {
+  const sp = seenPath(dir, sessionId);
+  let seen = [];
+  try {
+    seen = sp ? JSON.parse(fs.readFileSync(sp, 'utf8')) : [];
+  } catch {
+    seen = [];
+  }
+  const fresh = [];
+  const keys = new Set(seen);
+  for (const v of violations) {
+    const k = violationKey(v);
+    if (keys.has(k)) continue;
+    keys.add(k);
+    fresh.push(v);
+  }
+  if (!fresh.length) return violations;
+  const ledger = loadLedger(root);
+  const date = now.toISOString().slice(0, 10);
+  for (const v of fresh) {
+    const rule = ledger.rules.find((r) => r.id === v.rule.id);
+    if (!rule) continue;
+    rule.violations = (rule.violations || 0) + 1;
+    rule.history.push({
+      date,
+      event: 'violated',
+      checkpoint,
+      where: v.command ? 'command' : `${v.file}${v.line ? `:${v.line}` : ''}`,
+    });
+  }
+  saveLedger(root, ledger);
+  if (sp) writeFile(sp, JSON.stringify([...keys].slice(-500)));
+  return violations;
+}
+
+// ---- The hooks ------------------------------------------------------------------------------------------
+
+function context(input, env) {
+  const cwd = (input && input.cwd) || env.CLAUDE_PROJECT_DIR || process.cwd();
+  const root = env.NSIT_ROOT || projectRoot(cwd);
+  if (!fs.existsSync(ledgerPath(root))) return null;
+  const ledger = loadLedger(root);
+  const dir = env.CLAUDE_PLUGIN_DATA || null;
+  const seed = loadSeed(dir, root);
+  refreshFastCache(dir, root, ledger, seed);
+  return { cwd, root, ledger, dir, seed };
+}
+
+function deny(ctx, input, violations, checkpoint) {
+  const reported = violations.map((v) => ({ ...v, rule: ctx.ledger.rules.find((r) => r.id === v.rule.id) || v.rule }));
+  const reason = violationReport(reported, checkpoint); // counts as they were before this one
+  recordViolations(ctx.root, violations, { checkpoint, dir: ctx.dir, sessionId: input.session_id });
+  refreshFastCache(ctx.dir, ctx.root, loadLedger(ctx.root), ctx.seed);
+  return denyOutput(reason);
+}
+
+/**
+ * PreToolUse on Bash. Returns the hook's stdout: a deny decision, or '' to let the command run.
+ * Options: { model } replaces the push review's model call in tests.
+ */
+export function onBash(input, env = process.env, opts = {}) {
+  const command = input && input.tool_input && input.tool_input.command;
+  if (typeof command !== 'string' || !command.trim()) return '';
+  const ctx = context(input, env);
+  if (!ctx) return '';
+
+  const cmdV = commandViolations(commandRules(ctx.ledger), command);
+  if (cmdV.length) return deny(ctx, input, cmdV, 'command');
+
+  const kind = classifyCommand(command, ctx.seed);
+  const pushing = kind.push || kind.pr;
+  if (!pushing && !kind.commit && !kind.test) return '';
+  const pattern = patternRules(ctx.ledger);
+  const prose = proseRules(ctx.ledger);
+  if (!pattern.length && !(pushing && prose.length)) return '';
+  const repo = repoFor(ctx.cwd, ctx.root);
+  if (!repo) return '';
+
+  let added;
+  let checkpoint;
+  const withWorkingTree = kind.gitAdd || kind.commitAll;
+  if (pushing) {
+    checkpoint = kind.pr ? 'pr' : 'push';
+    const base = pushBase(repo.top, { pr: kind.pr });
+    if (!base && !kind.commit) return '';
+    if (kind.commit) {
+      // `git commit … && git push`: the commit doesn't exist yet, so check what it will add too.
+      const from = base || (hasHead(repo.top) ? 'HEAD' : EMPTY_TREE);
+      added = withWorkingTree ? workingAdded(repo.top, from) : parseDiff(git([...DIFF, '--cached', from], repo.top));
+    } else added = parseDiff(git([...DIFF, base, 'HEAD'], repo.top));
+  } else if (kind.commit) {
+    checkpoint = 'commit';
+    added = withWorkingTree ? workingAdded(repo.top) : stagedAdded(repo.top);
+  } else {
+    checkpoint = 'test';
+    added = workingAdded(repo.top);
+  }
+  added = withPrefix(repo.prefix, added).filter((a) => !isOwnFile(a.file));
+  if (!added.length) return '';
+
+  const v = patternViolations(pattern, added);
+  if (v.length) return deny(ctx, input, v, checkpoint);
+
+  if (pushing) {
+    const found = proseReview({ rules: prose, added, dir: ctx.dir, env, model: opts.model });
+    if (found.length) return deny(ctx, input, found, checkpoint);
+  }
+  return '';
+}
+
+/** PreToolUse on Edit / Write / MultiEdit: blocks a repeat of a broken rule as it is written (D9 escalation). */
+export function onEdit(input, env = process.env) {
+  const ti = input && input.tool_input;
+  if (!ti || typeof ti.file_path !== 'string') return '';
+  const ctx = context(input, env);
+  if (!ctx) return '';
+  const rules = editTimeRules(ctx.ledger);
+  if (!rules.length) return '';
+  const abs = path.resolve(ctx.cwd, ti.file_path);
+  let rel;
+  try {
+    rel = path.relative(fs.realpathSync(ctx.root), fs.existsSync(abs) ? fs.realpathSync(abs) : path.join(fs.realpathSync(path.dirname(abs)), path.basename(abs)));
+  } catch {
+    rel = path.relative(ctx.root, abs);
+  }
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return '';
+  rel = rel.split(path.sep).join('/');
+  if (isOwnFile(rel)) return '';
+  const inScopeRules = rules.filter((r) => inScope(r.scope.paths, rel));
+  if (!inScopeRules.length) return '';
+  const added = editAddedLines(input.tool_name, ti, rel, readOr(abs, ''));
+  const v = patternViolations(inScopeRules, added);
+  return v.length ? deny(ctx, input, v, 'edit') : '';
+}
+
+/** PreToolUse on simulator and browser-preview tools: a local-testing checkpoint on the uncommitted diff (D10b). */
+export function onTool(input, env = process.env) {
+  const ctx = context(input, env);
+  if (!ctx) return '';
+  const pattern = patternRules(ctx.ledger);
+  if (!pattern.length) return '';
+  const repo = repoFor(ctx.cwd, ctx.root);
+  if (!repo) return '';
+  const v = patternViolations(pattern, withPrefix(repo.prefix, workingAdded(repo.top)));
+  return v.length ? deny(ctx, input, v, 'tool') : '';
+}
+
+// The user's words that mean "the next step is trying the app" (D10). The shell filter in hooks/prompt.sh
+// must let all of these through (a unit test checks it).
+export const TESTING_WORDS = [
+  /\b(test|try|check) (it|this|that|them|the (app|feature|change|changes|build|fix))\b/i,
+  /\b(on|in) (the|a) (simulator|emulator|browser|device|phone)\b/i,
+  /\b(feature|it|this|that|everything)('s| is| are) (done|ready|finished|complete)\b/i,
+  /\b(i'?ll|i will|let me|going to|gonna|ready to|want to) (test|try|check|run)\b/i,
+  /\bready (for|to) (test|testing|try|qa|review)\b/i,
+  /\b(run|start|launch|open|spin up) the (app|dev server|server|simulator|emulator|site)\b/i,
+  /\bmanual(ly)? test/i,
+];
+
+export const isTestingPrompt = (prompt) => {
+  const p = String(prompt || '').replace(/[‘’ʼ]/g, "'");
+  return TESTING_WORDS.some((re) => re.test(p));
+};
+
+/** UserPromptSubmit: when the user is about to test, report broken rules in the uncommitted diff. '' otherwise. */
+export function testingPromptReport(input, { root, dir }) {
+  if (!input || !isTestingPrompt(input.prompt)) return '';
+  if (!fs.existsSync(ledgerPath(root))) return '';
+  const ledger = loadLedger(root);
+  const pattern = patternRules(ledger);
+  if (!pattern.length) return '';
+  const repo = repoFor(input.cwd || root, root);
+  if (!repo) return '';
+  const v = patternViolations(pattern, withPrefix(repo.prefix, workingAdded(repo.top)));
+  if (!v.length) return '';
+  const report = testingReport(v);
+  recordViolations(root, v, { checkpoint: 'prompt', dir, sessionId: input.session_id });
+  return report;
+}

@@ -1,6 +1,7 @@
 #!/bin/sh
-# UserPromptSubmit fast path (design D3, D8). Plain shell: exits at once, adding nothing, unless the prompt has
-# rule-like words or a captured batch is waiting. Only then does Node run. Never blocks the prompt.
+# UserPromptSubmit fast path (design D3, D8, D10). Plain shell: exits at once, adding nothing, unless the prompt
+# has rule-like words, a captured batch is waiting, or the user is about to test in a project with rules.
+# Only then does Node run. Never blocks the prompt.
 [ -n "$NSIT_NESTED" ] && exit 0          # inside our own background `claude -p`: nothing to do
 [ -n "$CLAUDE_PLUGIN_DATA" ] || exit 0
 input=$(cat) || exit 0
@@ -14,10 +15,20 @@ if [ -n "$waiting" ]; then
 fi
 
 if [ -z "$waiting" ]; then
+  prompt=$(printf '%s' "$input" | grep -oE '"prompt" *: *"([^"\\]|\\.)*"')
   # Coarse filter on the prompt field only; lib/capture.mjs makes the precise decision.
-  printf '%s' "$input" | grep -oE '"prompt" *: *"([^"\\]|\\.)*"' | LC_ALL=C grep -qiE \
-    "always|never|don.{0,3}t|do not|from (now|here) on|going forward|this (project|repo|codebase|code base|app|monorepo)|our (project|repo|codebase|code base|app|monorepo)|we (use|prefer|avoid|stick|keep)|our (convention|rule|standard|style)|instead of|prefer|avoid|stop using|make sure|must|remember (that|to)|(^|[^a-z])use [a-z]" \
-    || exit 0
+  if ! printf '%s' "$prompt" | LC_ALL=C grep -qiE \
+    "always|never|don.{0,3}t|do not|from (now|here) on|going forward|this (project|repo|codebase|code base|app|monorepo)|our (project|repo|codebase|code base|app|monorepo)|we (use|prefer|avoid|stick|keep)|our (convention|rule|standard|style)|instead of|prefer|avoid|stop using|make sure|must|remember (that|to)|(^|[^a-z])use [a-z]"; then
+    # About to test ("test it", "the feature is done")? Only matters when the project has rules (design D10).
+    d=${CLAUDE_PROJECT_DIR:-$PWD}
+    while [ ! -f "$d/.claude/never-say-it-twice/ledger.json" ]; do
+      [ -n "$d" ] || exit 0
+      d=${d%/*}
+    done
+    printf '%s' "$prompt" | LC_ALL=C grep -qiE \
+      "test|try|check|simulator|emulator|browser|device|phone|done|ready|finished|complete|launch|spin up|(run|start|open) the" \
+      || exit 0
+  fi
 fi
 
 command -v node >/dev/null 2>&1 || exit 0

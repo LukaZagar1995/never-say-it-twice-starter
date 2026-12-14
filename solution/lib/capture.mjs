@@ -4,7 +4,7 @@
 //   - extractionRequest() / parseModelOutput() / cleanDrafts(): around the one background model call.
 // No model call and no network here; everything is pure and unit-tested.
 import { findSensitive, maskSensitive } from './redact.mjs';
-import { addRule, activeRules, EXPIRY_KINDS, STRENGTHS } from './ledger.mjs';
+import { addRule, activeRules, validateCheck, EXPIRY_KINDS, STRENGTHS } from './ledger.mjs';
 
 // Phrasing that usually states a standing rule or convention. Kept in step with the coarser shell filter in
 // hooks/prompt.sh, which must let through everything these match (a unit test checks it).
@@ -82,10 +82,11 @@ export function candidateSentences(prompt) {
 
 export const EXTRACTION_SYSTEM_PROMPT = `You find lasting project rules in what a developer told their coding assistant.
 Reply with a JSON array only, no prose, no code fence. Reply [] when there is none.
-Each item: {"text": "<imperative rule, 20 words at most>", "why": "<the reason the user gave, or empty>", "scope": {"paths": [<repo-relative globs such as "src/api/**"; [] means the whole project>]}, "strength": "remind" | "block", "expiry": null | {"kind":"revisit","date":"YYYY-MM-DD"} | {"kind":"branch-merged","branch":"<name>"} | {"kind":"path-exists"|"path-gone","path":"<path>"} | {"kind":"dependency","package":"<name>","condition":"present|absent|>=<version>"}, "replaces": [<ids of existing rules this one changes or contradicts>], "quote": "<the user's words it comes from, 25 words at most>"}
+Each item: {"text": "<imperative rule, 20 words at most>", "why": "<the reason the user gave, or empty>", "scope": {"paths": [<repo-relative globs such as "src/api/**"; [] means the whole project>]}, "strength": "remind" | "block", "expiry": null | {"kind":"revisit","date":"YYYY-MM-DD"} | {"kind":"branch-merged","branch":"<name>"} | {"kind":"path-exists"|"path-gone","path":"<path>"} | {"kind":"dependency","package":"<name>","condition":"present|absent|>=<version>"}, "check": null | {"kind":"forbid-pattern","pattern":"<JavaScript regex that must not appear in added lines of files in scope>"} | {"kind":"forbid-command","pattern":"<JavaScript regex a shell command must not match>"}, "replaces": [<ids of existing rules this one changes or contradicts>], "quote": "<the user's words it comes from, 25 words at most>"}
 Keep only standing instructions or conventions the USER stated for this project: how code is written, tools and libraries used or banned, commands, structure, process.
 Leave out: one-off task requests ("fix this bug", "use X in this function"), questions, ideas Claude proposed, anything temporary ("for now", "while I debug", "just this once", "today"). Temporary remarks never become rules and never weaken a rule.
 Use a path scope only when the user tied the rule to a folder or file kind. Strength is "remind"; use "block" only when the user called it a hard rule ("must never", "not allowed", "forbidden"). A plain "never" is "remind". Set expiry only when the user gave an end condition.
+Add a check only when a short regex catches exactly what the rule forbids, e.g. "never use console.log in src" -> {"kind":"forbid-pattern","pattern":"console\\\\.log\\\\("}, "never use npm" -> {"kind":"forbid-command","pattern":"(^|[;&|]\\\\s*)npm\\\\s"}. Otherwise "check": null.
 If an existing rule already says the same thing, leave it out. If the new rule changes or contradicts an existing one, list that rule's id in "replaces" and write the full new rule.
 Never include secrets, keys, passwords, people's names, emails or other personal data.`;
 
@@ -133,6 +134,14 @@ function validExpiry(e) {
   return e;
 }
 
+function validCheck(c) {
+  try {
+    return validateCheck(c);
+  } catch {
+    return null; // a bad regex just makes it a prose rule
+  }
+}
+
 /**
  * Turns raw model drafts into safe pending drafts: right shape, nothing temporary, nothing sensitive, no
  * duplicates of existing or already-pending rules, `replaces` only naming active rules (D19), and each one
@@ -155,6 +164,7 @@ export function cleanDrafts(raw, { ledger, pending = [], max = 5 } = {}) {
       scope: { paths: Array.isArray(d.scope?.paths) ? d.scope.paths.map(String).filter(Boolean).slice(0, 10) : [] },
       strength: STRENGTHS.includes(d.strength) ? d.strength : 'remind',
       expiry: validExpiry(d.expiry),
+      check: validCheck(d.check),
       replaces: [...new Set((Array.isArray(d.replaces) ? d.replaces : []).map(String).filter((id) => activeIds.has(id)))],
       quote,
     };

@@ -7,13 +7,16 @@
 //   nsit pending list [--json]                    rules captured from the conversation, waiting for approval
 //   nsit pending approve [p1 p2 ...]              save them (all when no ids are given)
 //   nsit pending discard [p1 p2 ...]              drop them; nothing is written (all when no ids are given)
-// Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data.
+//   nsit check [--staged]                         run the scripted checks on the uncommitted (or staged) changes
+// Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data, 3 `check` found a violation.
 import fs from 'node:fs';
 import { projectRoot, gitInfo } from './git.mjs';
-import { loadLedger, saveLedger, addRule, forgetRule, activeRules, ledgerPath, LEDGER_REL } from './ledger.mjs';
+import { loadLedger, saveLedger, addRule, forgetRule, activeRules, ledgerPath, originLabel, LEDGER_REL } from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
 import { dataDir, loadPending, removePending } from './pending.mjs';
+import { patternRules, patternViolations, violationReport, isOwnFile } from './checks.mjs';
+import { stagedAdded, workingAdded } from './checkpoint.mjs';
 
 const STALE_NOTE =
   'CLAUDE.md and .claude/rules/never-say-it-twice/ are regenerated and up to date; ' +
@@ -60,9 +63,11 @@ function expiryLabel(e) {
   }
 }
 
-function originLabel(o) {
-  const where = [o.branch, o.commit && `@${o.commit}`].filter(Boolean).join('');
-  return [o.role, o.date, where, o.ticket].filter(Boolean).join(' · ');
+
+function checkLabel(c) {
+  if (!c) return null;
+  const re = `/${c.pattern}/${c.flags || ''}`;
+  return c.kind === 'forbid-pattern' ? `checked: ${re} must not be added` : `checked: commands must not match ${re}`;
 }
 
 function budgetLine(summary) {
@@ -89,6 +94,7 @@ function cmdAdd(root, flags) {
   if (flags['dry-run']) {
     console.log(`Would remember: ${ruleLine(rule).replace(/ \[r[0-9a-f]+\]$/, '')}`);
     console.log(`  applies to: ${scopeLabel(rule)}${rule.expiry ? ` · ${expiryLabel(rule.expiry)}` : ''}`);
+    console.log(`  ${checkLabel(rule.check) || 'prose rule: reviewed by a model at push / PR'}`);
     for (const r of replaced) console.log(`  replaces: ${ruleLine(r)}`);
     return;
   }
@@ -130,6 +136,8 @@ function cmdList(root, flags) {
       if (r.why) console.log(`      why: ${r.why}`);
       const exp = expiryLabel(r.expiry);
       console.log(`      from: ${originLabel(r.origin)}${strength}${exp ? ` · ${exp}` : ''}`);
+      const chk = checkLabel(r.check);
+      if (chk || r.violations) console.log(`      ${[chk, r.violations ? `broken ${r.violations} time(s)` : null].filter(Boolean).join(' · ')}`);
     }
   }
   const active = activeRules(ledger);
@@ -177,6 +185,7 @@ function cmdPending(root, positional, flags) {
       console.log(`  [${d.pid}] ${d.text}${d.strength === 'block' ? ' · hard rule' : ''}`);
       if (d.why) console.log(`      why: ${d.why}`);
       console.log(`      applies to: ${scopeLabel(d)}${d.expiry ? ` · ${expiryLabel(d.expiry)}` : ''}`);
+      if (d.check) console.log(`      ${checkLabel(d.check)}`);
       for (const id of d.replaces || []) {
         const old = ledger.rules.find((r) => r.id === id);
         if (old) console.log(`      replaces [${id}]: ${old.text}`);
@@ -236,6 +245,23 @@ function cmdPending(root, positional, flags) {
   throw new Error('Usage: nsit pending <list|approve|discard> [ids]');
 }
 
+function cmdCheck(root, flags) {
+  const ledger = loadLedger(root);
+  const rules = patternRules(ledger);
+  if (!rules.length) {
+    console.log('No rule has a check a script can run. Prose rules are reviewed at push / PR time.');
+    return;
+  }
+  const added = (flags.staged ? stagedAdded(root) : workingAdded(root)).filter((a) => !isOwnFile(a.file));
+  const v = patternViolations(rules, added);
+  if (!v.length) {
+    console.log(`No ${flags.staged ? 'staged' : 'uncommitted'} change breaks a checked rule (${rules.length} checked).`);
+    return;
+  }
+  console.log(violationReport(v, flags.staged ? 'commit' : 'test').replace(/^never-say-it-twice blocked [^:]*:/, 'These changes would be blocked:'));
+  process.exitCode = 3;
+}
+
 function cmdRender(root) {
   const summary = renderAll(root, loadLedger(root));
   console.log(budgetLine(summary));
@@ -252,11 +278,12 @@ export function main(argv) {
       case 'forget': return cmdForget(root, positional, flags);
       case 'render': return cmdRender(root);
       case 'pending': return cmdPending(root, positional, flags);
+      case 'check': return cmdCheck(root, flags);
       case 'where':
         console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
         return;
       default:
-        console.log('Usage: nsit <add|list|forget|render|where|pending>  (see the top of lib/cli.mjs)');
+        console.log('Usage: nsit <add|list|forget|render|where|pending|check>  (see the top of lib/cli.mjs)');
         process.exitCode = command ? 1 : 0;
     }
   } catch (err) {
