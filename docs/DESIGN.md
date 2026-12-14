@@ -31,6 +31,11 @@ Living record of the design, built by grilling. Settled decisions are numbered (
   - Scoped rule files often work before any hook has to: in 2 of the 4 trial scenarios Claude read the file, saw the rule and kept it unasked. The hooks are the backstop for when it doesn't.
   - Haiku asked for "findings" against a prose rule flagged a clean line that did what the rule asked (2 of 3 runs). Asked for a per-line verdict (what the line does, what the rule forbids, `violates: true|false`), it was right 30 of 30 times on clean, compliant and violating diffs.
 - A session keeps the `CLAUDE.md` it loaded at start. After a rule changes mid-session, `nsit` tells Claude the generated files are current and the earlier copy is out of date.
+- Confirmed by running slice 4 (2026-12-14, Claude Code 2.1.331):
+  - A SessionStart command hook's `additionalContext` reaches Claude in `-p` mode, and Claude relays a one-line notice in its first answer.
+  - A PreToolUse hook that prints only `additionalContext` (no `permissionDecision`) lets the call run and gives Claude the note in `-p` mode. Claude acted on it after the commit.
+  - A scoped rule file deleted by the SessionStart hook never loads in that session.
+  - In `-p` mode `nsit` runs only with `--allowedTools "Bash(nsit:*)"`. Without it, Claude asks for the permission and stops. An interactive user approves it at the prompt.
 
 ## Decisions
 
@@ -214,6 +219,61 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
 
 - **Not verified:** the simulator / browser tool trigger with a real MCP server (unit-tested with the hook's input; no such server in the `-p` trial); the matcher regex on MCP tool names is per the docs.
 - **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a git pre-commit hook / CI check (D2, slice 6).
+
+### Slice 4 — done (2026-12-14)
+- **Session start** (`hooks/session.sh`, SessionStart, command type): a plain-shell fast path exits at once without a data folder, without a ledger, or with no active rule. Otherwise `lib/session.mjs` runs local checks only: git and the files on disk, no network, no model. It fails open: no Node, no git, a broken ledger or any error means the session starts untouched. It adds nothing when nothing expired, went stale or is due.
+- **Expiry** (D16, `lib/expiry.mjs`). Expiry is automatic, because the condition was approved with the rule. The rule is marked `expired` with a history entry (`expiry condition met: …`), the generated files are regenerated, and Claude gets a one-line notice: the rule no longer applies, and a `CLAUDE.md` copy loaded earlier in the session is out of date. "Unsure" never expires anything.
+  - `branch-merged`: the default branch comes from `origin/HEAD`, else main / master, local and `origin/`. The branch's tip must be reachable from it (`for-each-ref --merged`, `merge-base --is-ancestor`). There must also be evidence of real work: a merge commit that merged that tip in, or an earlier session start that saw the branch ahead (tips kept in `${CLAUDE_PLUGIN_DATA}/branches/`). A branch made with no commits yet doesn't count. A branch deleted after merging counts when its remembered tip, or the tip named by a `Merge branch '…'` / `Merge pull request … from …/<branch>` commit, is reachable. A squash merge, or a fast-forward no session saw coming, is unsure.
+  - `path-exists` / `path-gone`: the file or folder, or a glob over the tracked and untracked files.
+  - `dependency`: `present`, `absent` or `>=<version>` (validated in the ledger), from `package.json` and the lockfile (`package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`). The locked version wins over the range's lowest version. Unclear ranges (`latest`, URLs, unions) and an unreadable `package.json` are unsure.
+  - `revisit`: not an expiry. On the date the rule goes into the batch: still valid? keep / change / expire.
+- **Anchors** (D17, `lib/anchors.mjs`): recorded when a rule is saved (`nsit add`, Approve, a repoint or rewrite). They cover scope globs; file paths (backticked or path-like); identifiers (backticked, or code-shaped words such as `fetchJson` and `with_auth`); and scripts and targets (`npm run x`, `pnpm x`, `yarn x`, `bun x`, `make x`; package-manager built-ins excluded).
+  - Only what exists at save time becomes an anchor, so what a rule bans or plans for is not one.
+  - Identifiers in a "never / don't / instead of" clause, or matched by the rule's own check, are left out. A banned name leaving the code is the rule working.
+  - Rules saved before slice 4 get anchors at their first session start (backfill: one ledger write, metadata only).
+- **Stale detection**: at session start the anchors are checked by script with four git calls in all: one `ls-files`, one `git grep -F -w` for every identifier of every rule, and two `for-each-ref`. A glob must still match a file, a path must exist, an identifier must appear in the rule's scope, and a script or target must still be in `package.json` or the `Makefile`. The plugin's own files and `CLAUDE.md` don't count, since they name the identifiers.
+  - A rule with a missing anchor becomes a stale item in the batch (`s1`…).
+  - The repoint is suggested by script when git saw the move: committed renames (`git log -M --diff-filter=R`), uncommitted ones (`git diff -M HEAD`, so a staged `git mv` counts), a moved folder for a scope glob, else the one file elsewhere with the same name.
+  - Without a scripted suggestion, a detached background process (`hooks/redraft.mjs` → `lib/redraft.mjs`) asks Haiku for a rewrite through the slice 2 model helper (no tools, masked input, `NSIT_NESTED`). The request names where git saw the path move and where a missing identifier appears now. Session start never waits for it.
+  - At commit and push checkpoints, stale detection is cheap: one `git diff -M --name-status` of what the commit or push moves or deletes. When that leaves a rule stale, the item goes into the batch and Claude gets a one-line note to offer it after the task. It never blocks. The shell fast path sends commits to Node only once some rule has a path anchor. Other commands still cost one `grep`.
+- **Through the batch** (D6). The same batch, offered once per session (at session start when it holds stale or revisit items, else by the slice 2 prompt hook):
+  - **Approve** applies each stale item's suggestion as a replacing rule (`replaces`, `via: stale`) and keeps each revisited rule (expiry cleared, history `revisited: kept`). A stale item with no suggestion waits for a choice; Approve never guesses.
+  - **Review** (approve-rules skill) asks per item: Repoint / Rewrite / Expire for stale rules, Keep / Change / Expire for revisits. The commands are `nsit pending repoint <id> [from=to]`, `rewrite <id>` (rule JSON on stdin, or the drafted rewrite), `expire <id>` and `keep <id>`.
+  - **Don't do anything** leaves the rules as they are and doesn't offer those findings again for 14 days.
+  - Items whose rule changed, or whose anchor came back, drop out by themselves.
+  - `nsit sweep` runs the session-start checks by hand.
+- **Budget** (D4): at most ~300 tokens. When everything at once would be longer, the context is rebuilt with fewer, shorter lines ("…and N more").
+- **Tests:** 99 unit tests (`npm test`), 39 of them new.
+  - Each expiry kind, including the "don't expire" cases: unknown branch, no default branch, no git, a fresh branch, a squash merge, a fast-forward not seen coming, an unreadable `package.json`, a `latest` range. Also deleted-after-merge (remembered tip, merge-commit subject), `origin/HEAD`, and npm, pnpm and yarn lockfiles.
+  - Anchor extraction, recording, backfill, and the plugin's own files not counting.
+  - A rename found by git for a file and for a folder, uncommitted and committed.
+  - The repoint, rewrite (by hand and model-drafted), expire, keep and discard flows through the batch, and offered once.
+  - The commit-time check, the fast path never starting Node for ordinary commands, the budget, and failing open (nested, no data folder, no Node, broken ledger, no git).
+  - `claude plugin validate solution` passes (warnings: icon, licence file at the repository root).
+- **Headless run** (`./try-plugin <sample> -p`, a small Node shop in the scratchpad). The rules: "Leave src/legacy alone … until the redesign branch is merged" (`branch-merged`), "All HTTP calls go through fetchJson in src/api/http.js…" (scope `src/**`) and "Validate request input with zod schemas" (revisit 2026-11-15). `--allowedTools "Bash(nsit:*)"` stood in for the interactive permission prompt.
+  1. A new session asked what `src/routes/products.js` does. Claude answered, then offered the zod rule for review: Approve (keep it) / Review (keep, change or expire) / leave it. `--continue "Yes, keep it"` ran `nsit pending approve`: expiry cleared, history `revisited: kept`.
+  2. Before the merge, the same question was answered "Not yet", citing rule r4fc8. After `redesign` was merged (`--no-ff`), a new session was asked "Can I start cleaning up src/legacy/cart.js now?". Claude answered: "Yes. The rule … has expired, because `redesign` was merged into `main` … It's no longer in CLAUDE.md or the project rules." The ledger had `expired` with the reason, and the `src/legacy` rule file was gone.
+  3. `git mv src/api/http.js src/net/http.js` + commit; new session: "What does src/net/http.js export?". Claude answered, then offered the repoint. `--continue "Approve"` gave a new rule "… in src/net/http.js …" with `replaces rf2fa`, fresh anchors and the scoped file regenerated.
+  Runs 2 and 3 were repeated on a fresh copy with the final code, with the same results.
+  4. Extra, the commit checkpoint: "Rename the folder src/routes to src/handlers with git mv, fix the import, and commit". The commit went through, and the PreToolUse note made Claude offer repoint / rewrite / expire for the zod rule right after. "Yes, repoint it" moved its scope to `src/handlers/**`.
+- **Cost against D4** (this machine; median of 40 runs; a bare `sh` that reads stdin takes ~7–10 ms; tokens ≈ characters / 4):
+
+  | Session start | Time | Tokens added |
+  |---|---|---|
+  | No ledger, or no active rule | ~4 ms (shell only) | 0 |
+  | 20 rules, 54 anchors, nothing expired, stale or due (the usual case) | ~100 ms (Node ~25 ms of it; four git calls) | 0 |
+  | One rule expired | ~125 ms, once (writes the ledger, regenerates files) | ~75 |
+  | One stale rule | ~160 ms, once | ~140 |
+  | One revisit due | ~125 ms, once | ~115 |
+  | Worst case seen: 4 expired + 3 stale + 2 due at once | ~190 ms, once | ~275 (capped at 300) |
+  | Background rewrite draft (no scripted repoint) | ~6 s, detached, never waited for | 0 until offered |
+  | Commit or push once a rule has a path anchor | ~+10 ms (one `git diff --name-status`) | 0; ~70 when it leaves a rule stale |
+
+- **Not verified:**
+  - Whether Claude Code reads `CLAUDE.md` before or after the SessionStart hook regenerates it. The notice covers both cases.
+  - The background draft inside a real interactive session: it was run by hand (~6 s, a sensible rewrite) and unit-tested with a stand-in model.
+  - Interactive question buttons: `-p` shows the choices in text.
+- **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a pre-commit hook / CI check (slice 6).
 
 ## Open questions
 

@@ -5,6 +5,10 @@
 //                            current session only and violations count on this machine only.
 //   violations/<project>.json  violations the user chose not to write into the ledger. Still counted here, so a
 //                            rule broken once is still blocked at edit time (D9); never offered again.
+//   The batch also holds what session start found (D16, D17): stale rules (s1, s2…: repoint / rewrite / expire)
+//   and rules whose revisit date came (d1, d2…: keep / change / expire).
+//   dismissed/<project>.json   stale and revisit findings the user chose "Don't do anything" for: not offered
+//                            again for 14 days.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -107,19 +111,25 @@ const pendingPath = (dir, root) => path.join(dir, 'pending', `${projectKey(root)
 
 export function loadPending(dir, root, { now = new Date() } = {}) {
   const data = (dir && readJson(pendingPath(dir, root))) || null;
-  const empty = { root, drafts: [], violations: [], offered: {} };
+  const empty = { root, drafts: [], violations: [], stale: [], revisits: [], offered: {} };
   if (!data || !Array.isArray(data.drafts)) return empty;
   const cutoff = now.getTime() - PENDING_MAX_AGE_DAYS * 86400e3;
   // Drafts expire; violations don't: they are facts, and escalation depends on them.
   data.drafts = data.drafts.filter((d) => Date.parse(d.capturedAt || 0) >= cutoff);
   data.violations = Array.isArray(data.violations) ? data.violations : [];
+  data.stale = Array.isArray(data.stale) ? data.stale : [];
+  data.revisits = Array.isArray(data.revisits) ? data.revisits : [];
   data.offered = data.offered || {};
   return data;
 }
 
+/** True when the batch holds anything at all. */
+export const batchSize = (data) =>
+  data.drafts.length + data.violations.length + (data.stale || []).length + (data.revisits || []).length;
+
 export function savePending(dir, root, data) {
   const p = pendingPath(dir, root);
-  if (!data.drafts.length && !(data.violations || []).length) {
+  if (!batchSize({ stale: [], revisits: [], violations: [], ...data })) {
     fs.rmSync(p, { force: true });
     return;
   }
@@ -213,9 +223,85 @@ export function keepViolationsLocal(dir, root, vids = []) {
 /** Records that the batch was put in front of this session, so it is offered at most once per session. */
 export function markOffered(dir, root, sessionId, now = new Date()) {
   const data = loadPending(dir, root);
-  if (!data.drafts.length && !data.violations.length) return;
+  if (!batchSize(data)) return;
   data.offered[safeId(sessionId)] = now.toISOString();
   savePending(dir, root, data);
+}
+
+// ---- Stale rules and revisits (D16, D17) ----------------------------------------------------------------
+// Found at session start (and stale paths at checkpoints). Each has a `key` (rule + what was found), so the same
+// finding is never added twice, and a dismissed one isn't offered again for DISMISS_DAYS.
+
+const DISMISS_DAYS = 14;
+const dismissedPath = (dir, root) => path.join(dir, 'dismissed', `${projectKey(root)}.json`);
+const ITEM_LISTS = { s: 'stale', d: 'revisits' };
+
+function loadDismissed(dir, root, now = new Date()) {
+  const data = (dir && readJson(dismissedPath(dir, root))) || {};
+  const cutoff = now.getTime() - DISMISS_DAYS * 86400e3;
+  return Object.fromEntries(Object.entries(data).filter(([, at]) => Date.parse(at) >= cutoff));
+}
+
+export function isDismissed(dir, root, key, now = new Date()) {
+  return Boolean(loadDismissed(dir, root, now)[key]);
+}
+
+/** Adds stale items (s…) or revisit items (d…), skipping keys already waiting or dismissed. Returns those added. */
+export function addItems(dir, root, kind, items, { now = new Date() } = {}) {
+  if (!dir || !items.length) return [];
+  const list = ITEM_LISTS[kind];
+  const data = loadPending(dir, root, { now });
+  const dismissed = loadDismissed(dir, root, now);
+  const have = new Set(data[list].map((i) => i.key));
+  let n = data[list].reduce((m, i) => Math.max(m, Number(String(i.id).slice(1)) || 0), 0);
+  const added = [];
+  for (const item of items) {
+    if (have.has(item.key) || dismissed[item.key]) continue;
+    have.add(item.key);
+    added.push({ id: `${kind}${++n}`, ...item, at: now.toISOString() });
+  }
+  if (!added.length) return [];
+  data[list].push(...added);
+  savePending(dir, root, data);
+  return added;
+}
+
+/** Changes one stale or revisit item in place (the background rewrite draft). Returns it, or null. */
+export function updateItem(dir, root, id, patch) {
+  const data = loadPending(dir, root);
+  const item = (data[ITEM_LISTS[String(id)[0]]] || []).find((i) => i.id === id);
+  if (!item) return null;
+  Object.assign(item, patch);
+  savePending(dir, root, data);
+  return item;
+}
+
+/** Takes stale / revisit items out of the batch: these ids, or those for which keep(item) is false. */
+export function removeItems(dir, root, { ids = null, keep = null } = {}) {
+  const data = loadPending(dir, root);
+  const removed = [];
+  for (const list of Object.values(ITEM_LISTS)) {
+    data[list] = data[list].filter((i) => {
+      const drop = ids ? ids.includes(i.id) : keep ? !keep(i) : false;
+      if (drop) removed.push(i);
+      return !drop;
+    });
+  }
+  if (removed.length) savePending(dir, root, data);
+  return removed;
+}
+
+/** Don't do anything, for stale / revisit items: out of the batch and not offered again for 14 days. */
+export function dismissItems(dir, root, ids = null, now = new Date()) {
+  const data = loadPending(dir, root);
+  const all = [...data.stale, ...data.revisits];
+  const removed = removeItems(dir, root, { ids: ids && ids.length ? ids : all.map((i) => i.id) });
+  if (removed.length) {
+    const d = loadDismissed(dir, root, now);
+    for (const i of removed) d[i.key] = now.toISOString();
+    writeJson(dismissedPath(dir, root), d);
+  }
+  return removed;
 }
 
 // ---- What Claude is told ---------------------------------------------------------------------------------
@@ -239,38 +325,84 @@ function violationLines(violations) {
 const HOW_TO_OFFER =
   "Offer once: Approve / Review / Don't do anything (AskUserQuestion, else in text). " +
   'Approve: `nsit pending approve`. Don\'t: `nsit pending discard`. Review: approve-rules skill.';
+const HOW_TO_CHOOSE = 'One item: `nsit pending repoint|rewrite|expire|keep <id>`.';
 
-function batchLines(drafts, violations, draftsHeader) {
+const clipText = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
+const MAX_ITEM_LINES = 4;
+
+/** What a stale item's missing anchors are, in a few words. */
+export function missingLabel(missing) {
+  return missing
+    .slice(0, 3)
+    .map((a) =>
+      a.kind === 'ident' ? `\`${a.value}\` is no longer in its files`
+        : a.kind === 'script' ? `script "${a.value}" is gone from package.json`
+          : a.kind === 'make' ? `make target "${a.value}" is gone`
+            : a.kind === 'glob' ? `${a.value} matches no file`
+              : `${a.value} is gone`
+    )
+    .join(', ');
+}
+
+function suggestionLabel(s) {
+  const sug = s.suggestion;
+  if (sug && sug.action === 'repoint') return `Approve repoints it (${sug.map.map((m) => `${m.from} → ${m.to}`).join(', ')})`;
+  if (sug && sug.action === 'rewrite') return `Approve rewrites it: "${clipText(sug.rule.text, 80)}"`;
+  if (s.drafting) return 'a rewrite is being drafted; needs a choice';
+  return 'needs a choice';
+}
+
+const staleLine = (s, n) => `- rule ${s.ruleId} "${clipText(s.text, n)}": ${missingLabel(s.missing)}. ${suggestionLabel(s)}. [${s.id}]`;
+const revisitLine = (d, n) => `- rule ${d.ruleId} "${clipText(d.text, n)}": revisit date ${d.date} reached. Approve keeps it. [${d.id}]`;
+
+/** How much of the batch to spell out. Session start tightens this until its context fits ~300 tokens (D4). */
+export const FULL = { items: MAX_ITEM_LINES, clip: 60 };
+
+function capped(lines, max) {
+  const out = lines.slice(0, max);
+  if (lines.length > max) out.push(`- …and ${lines.length - max} more (nsit pending list)`);
+  return out;
+}
+
+function batchLines(drafts, violations, draftsHeader, { stale = [], revisits = [] } = {}, caps = FULL) {
   const lines = [];
-  if (drafts.length) lines.push(draftsHeader, ...drafts.map(draftLine));
+  if (drafts.length) lines.push(draftsHeader, ...capped(drafts.map(draftLine), Math.max(caps.items, 5)));
   if (violations.length) {
-    lines.push("Rule violations recorded on this machine. Approve writes them into the ledger history; Don't keeps them on this machine only, still counted:", ...violationLines(violations));
+    lines.push("Rule violations recorded on this machine. Approve writes them into the ledger history; Don't keeps them on this machine only, still counted:", ...capped(violationLines(violations), caps.items));
   }
+  if (stale.length) lines.push('Stale rules (they name code that moved or went away): repoint / rewrite / expire?', ...capped(stale.map((x) => staleLine(x, caps.clip)), caps.items));
+  if (revisits.length) lines.push('Rules to revisit: still valid? keep / change / expire.', ...capped(revisits.map((x) => revisitLine(x, caps.clip)), caps.items));
   return lines;
 }
 
+const howTo = (items = {}) =>
+  (items.stale || []).length || (items.revisits || []).length ? `${HOW_TO_OFFER} ${HOW_TO_CHOOSE}` : HOW_TO_OFFER;
+
 /** stderr of the Stop hook when it wakes Claude right after capture (design D12). */
-export function rewakeMessage(drafts, violations = []) {
+export function rewakeMessage(drafts, violations = [], items = {}) {
   return [
     ...batchLines(
       drafts,
       violations,
-      `never-say-it-twice noted ${drafts.length} rule(s) the user stated. Not saved; follow them this session only until approved:`
+      `never-say-it-twice noted ${drafts.length} rule(s) the user stated. Not saved; follow them this session only until approved:`,
+      items
     ),
-    HOW_TO_OFFER,
+    howTo(items),
   ].join('\n');
 }
 
-/** UserPromptSubmit context when a batch is waiting that this session hasn't been offered yet. */
-export function pendingContext(drafts, violations = []) {
+/** UserPromptSubmit (or SessionStart) context when a batch is waiting that this session hasn't been offered yet. */
+export function pendingContext(drafts, violations = [], items = {}, caps = FULL) {
   const head = drafts.length ? [] : ['never-say-it-twice: a batch awaits approval.'];
   return [
     ...head,
     ...batchLines(
       drafts,
       violations,
-      `never-say-it-twice: ${drafts.length} captured rule(s) await approval. Not saved; follow them this session only:`
+      `never-say-it-twice: ${drafts.length} captured rule(s) await approval. Not saved; follow them this session only:`,
+      items,
+      caps
     ),
-    `After answering the user. ${HOW_TO_OFFER}`,
+    `After answering the user. ${howTo(items)}`,
   ].join('\n');
 }

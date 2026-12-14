@@ -13,6 +13,9 @@ import {
   testingReport, denyOutput, inScope, isOwnFile,
 } from './checks.mjs';
 import { proseReview } from './review.mjs';
+import { hasPathAnchors, checkAnchors, repointFor, repointRule } from './anchors.mjs';
+import { openRepo } from './repo.mjs';
+import { addItems, missingLabel } from './pending.mjs';
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MAX_UNTRACKED_BYTES = 512 * 1024;
@@ -148,6 +151,7 @@ function writeFile(p, content) {
 // checks every command the classifier calls a checkpoint gets through. Inside the JSON command string, so the
 // boundaries are "not a word character" (the string's quotes count).
 const PUSH_RE = 'git[^"]*push|gh[^"]*pr';
+const COMMIT_RE = 'git[^"]*commit';
 const CHECKPOINT_RE = 'git[^"]*commit|(npm|pnpm|yarn|bun)[[:space:]]+(test|t|tst|start|dev|it|run|run-script|exec|dlx|x)([^a-z0-9_-])';
 // Runner names as whole words: at the start of the command or after a non-word character.
 const RUNNERS_RE =
@@ -166,6 +170,8 @@ export function bashFilter(ledger, seed) {
   const checks = patternRules(ledger).length > 0;
   if (checks) alts.push(PUSH_RE, CHECKPOINT_RE);
   else if (proseRules(ledger).length) alts.push(PUSH_RE);
+  // Commits and pushes that move or delete files a rule names are worth a stale check (D17).
+  if (!checks && hasPathAnchors(ledger)) alts.push(...(alts.includes(PUSH_RE) ? [] : [PUSH_RE]), COMMIT_RE);
   const words = [];
   for (const r of commandRules(ledger)) {
     const a = anchorsFor(r.check.pattern);
@@ -193,6 +199,7 @@ export function refreshFastCache(dir, root, ledger, seed) {
   if (editTimeRules(ledger).length) flags.push('edit');
   if (proseRules(ledger).length) flags.push('prose');
   if (commandRules(ledger).length) flags.push('cmd');
+  if (hasPathAnchors(ledger)) flags.push('anchors');
   const base = path.join(dir, 'fast', fastKey(root));
   const re = bashFilter(ledger, seed);
   writeFile(`${base}.bash`, re ? re + '\n' : '');
@@ -264,12 +271,99 @@ export function onBash(input, env = process.env, opts = {}) {
   const kind = classifyCommand(command, ctx.seed);
   const pushing = kind.push || kind.pr;
   if (!pushing && !kind.commit && !kind.test) return '';
+  const anchored = (pushing || kind.commit) && hasPathAnchors(ctx.ledger);
   const pattern = patternRules(ctx.ledger);
   const prose = proseRules(ctx.ledger);
-  if (!pattern.length && !(pushing && prose.length)) return '';
+  const checks = pattern.length || (pushing && prose.length);
+  if (!checks && !anchored) return '';
   const repo = repoFor(ctx.cwd, ctx.root);
   if (!repo) return '';
 
+  let note = '';
+  if (anchored) {
+    try {
+      note = staleAtCheckpoint(ctx, repo, kind, input.session_id);
+    } catch {
+      note = ''; // fail open
+    }
+  }
+  const verdict = checks ? checkBash(ctx, input, kind, repo, opts, env) : '';
+  return verdict || (note ? contextOutput(note) : '');
+}
+
+/** PreToolUse output that lets the call run and adds a short note for Claude. */
+const contextOutput = (text) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: text } });
+
+/**
+ * At a commit or push (D17, cheaply): the paths this change renames or deletes. A rule with a path or glob
+ * anchor among them that no longer exists becomes a stale item in the batch, with the rename as its repoint.
+ * Returns a one-line note for Claude, or ''. Never blocks.
+ */
+export function staleAtCheckpoint(ctx, repo, kind, sessionId) {
+  let range;
+  if (kind.push || kind.pr) {
+    const base = pushBase(repo.top, { pr: kind.pr });
+    if (!base && !kind.commit) return '';
+    range = kind.commit ? [base || 'HEAD'] : [base, 'HEAD'];
+  } else range = kind.gitAdd || kind.commitAll ? ['HEAD'] : ['--cached', 'HEAD'];
+  if (!hasHead(repo.top)) return '';
+  const out = git(['-c', 'core.quotePath=false', 'diff', '-M', '--name-status', ...range], repo.top) || '';
+  const moved = [];
+  const gone = [];
+  for (const line of out.split('\n')) {
+    const p = line.split('\t');
+    if (/^R\d*$/.test(p[0]) && p.length === 3) moved.push([repo.prefix + p[1], repo.prefix + p[2]]);
+    else if (p[0] === 'D' && p.length === 2) gone.push(repo.prefix + p[1]);
+  }
+  if (!moved.length && !gone.length) return '';
+  const touched = [...moved.map((m) => m[0]), ...gone];
+  const r = openRepo(ctx.root);
+  const items = [];
+  for (const rule of ctx.ledger.rules) {
+    if (rule.status !== 'active' || !Array.isArray(rule.anchors)) continue;
+    const anchors = rule.anchors.filter(
+      (a) => (a.kind === 'path' && touched.some((f) => f === a.value || f.startsWith(a.value + '/'))) ||
+        (a.kind === 'glob' && touched.some((f) => inScope([a.value], f)))
+    );
+    if (!anchors.length) continue;
+    const { missing } = checkAnchors(r, rule, anchors);
+    if (!missing.length) continue;
+    const map = [];
+    for (const a of missing) {
+      const m = repointFor(r, a, moved);
+      if (!m) {
+        map.length = 0;
+        break;
+      }
+      map.push(m);
+    }
+    const key = `stale:${rule.id}:${missing.map((a) => `${a.kind}=${a.value}`).sort().join('|')}`;
+    items.push({
+      ruleId: rule.id,
+      text: rule.text,
+      missing,
+      key,
+      suggestion: map.length ? { action: 'repoint', map: map.map(({ from, to }) => ({ from, to })), rule: repointRule(rule, map) } : null,
+    });
+  }
+  const added = addItems(ctx.dir, ctx.root, 's', items);
+  if (!added.length) return '';
+  const what = kind.commit ? 'commit' : 'push';
+  return added
+    .slice(0, 3)
+    .map((i) =>
+      `never-say-it-twice: this ${what} leaves rule ${i.ruleId} stale (${missingLabel(i.missing)}). ` +
+      `It waits in the approval batch as ${i.id}${i.suggestion ? ` with a repoint to ${i.suggestion.map.map((m) => m.to).join(', ')}` : ''}. ` +
+      `After this task, offer it: repoint / rewrite / expire (\`nsit pending approve ${i.id}\` applies the suggestion; approve-rules skill for the rest).`
+    )
+    .join('\n');
+}
+
+/** The scripted checks (and the push review) on a commit, push, PR or test run: a deny decision, or ''. */
+function checkBash(ctx, input, kind, repo, opts, env) {
+  const pushing = kind.push || kind.pr;
+  const pattern = patternRules(ctx.ledger);
+  const prose = proseRules(ctx.ledger);
   let added;
   let checkpoint;
   const withWorkingTree = kind.gitAdd || kind.commitAll;

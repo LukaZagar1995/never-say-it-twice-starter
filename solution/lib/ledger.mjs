@@ -15,6 +15,7 @@ export const EXPIRY_KINDS = ['revisit', 'branch-merged', 'path-exists', 'path-go
 //   forbid-command: a regex a Bash command must not match.
 export const CHECK_KINDS = ['forbid-pattern', 'forbid-command'];
 export const CHECK_FLAGS = /^i?$/;
+export const DEPENDENCY_CONDITION = /^(present|absent|>=v?\d+(\.\d+){0,2})$/;
 
 export function ledgerPath(root) {
   return path.join(root, LEDGER_REL);
@@ -71,6 +72,11 @@ function validateExpiry(expiry) {
   if (!expiry[need[expiry.kind]]) throw new Error(`Expiry "${expiry.kind}" needs "${need[expiry.kind]}"`);
   if (expiry.kind === 'revisit' && !/^\d{4}-\d{2}-\d{2}$/.test(expiry.date)) {
     throw new Error('A revisit date must look like YYYY-MM-DD');
+  }
+  if (expiry.kind === 'dependency') {
+    const c = String(expiry.condition || 'present').replace(/\s+/g, '');
+    if (!DEPENDENCY_CONDITION.test(c)) throw new Error('A dependency condition is "present", "absent" or ">=<version>"');
+    return { ...expiry, condition: c };
   }
   return { ...expiry };
 }
@@ -162,6 +168,20 @@ export function forgetRule(ledger, id, { reason = '', now = new Date() } = {}) {
   assertClean(reason);
   rule.status = 'retired';
   rule.history.push({ date: today(now), event: 'forgotten', ...(reason ? { reason } : {}) });
+  return rule;
+}
+
+/**
+ * Marks a rule expired (design D16): its agreed end condition was met, or the user chose "expire" for a stale or
+ * revisited rule in the batch (D17). It stays in the ledger as history and leaves the generated files.
+ */
+export function expireRule(ledger, id, { reason = '', now = new Date() } = {}) {
+  const rule = ledger.rules.find((r) => r.id === id);
+  if (!rule) throw new Error(`No rule ${id}`);
+  if (rule.status !== 'active') throw new Error(`Rule ${id} is already ${rule.status}`);
+  assertClean(reason);
+  rule.status = 'expired';
+  rule.history.push({ date: today(now), event: 'expired', ...(reason ? { reason } : {}) });
   return rule;
 }
 

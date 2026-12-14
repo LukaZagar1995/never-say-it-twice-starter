@@ -7,14 +7,25 @@
 //   nsit pending list [--json]                    the batch: captured rules (p1…) and recorded violations (v1…)
 //   nsit pending approve [p1 v1 ...]              save rules, write violations into the ledger (all when no ids)
 //   nsit pending discard [p1 v1 ...]              drop rules; keep violations on this machine only (all when no ids)
+//   nsit pending repoint <s1> [from=to ...]       a stale rule: replace it with its paths moved (git's suggestion)
+//   nsit pending rewrite <s1|d1> [--json '<rule>'] replace a stale or revisited rule (the drafted rewrite if none given)
+//   nsit pending expire <s1|d1>                   expire a stale or revisited rule (kept in the ledger as history)
+//   nsit pending keep <d1>                        a revisited rule is still valid: keep it, no more reminder
 //   nsit check [--staged]                         run the scripted checks on the uncommitted (or staged) changes
+//   nsit sweep                                    run the session-start checks now: expiry, revisit dates, stale rules
 // Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data, 3 `check` found a violation.
 import fs from 'node:fs';
 import { projectRoot, gitInfo } from './git.mjs';
-import { loadLedger, saveLedger, addRule, forgetRule, activeRules, ledgerPath, originLabel, LEDGER_REL } from './ledger.mjs';
+import { loadLedger, saveLedger, addRule, forgetRule, expireRule, activeRules, ledgerPath, originLabel, LEDGER_REL } from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
-import { dataDir, loadPending, removePending, removeViolations, keepViolationsLocal, localViolationCounts } from './pending.mjs';
+import {
+  dataDir, loadPending, removePending, removeViolations, keepViolationsLocal, localViolationCounts, removeItems,
+  dismissItems, missingLabel,
+} from './pending.mjs';
+import { openRepo } from './repo.mjs';
+import { recordAnchors, repointRule } from './anchors.mjs';
+import { sweep } from './session.mjs';
 import { patternRules, patternViolations, violationReport, isOwnFile } from './checks.mjs';
 import { stagedAdded, workingAdded } from './checkpoint.mjs';
 
@@ -98,6 +109,7 @@ function cmdAdd(root, flags) {
     for (const r of replaced) console.log(`  replaces: ${ruleLine(r)}`);
     return;
   }
+  rule.anchors = recordAnchors(openRepo(root), rule);
   saveLedger(root, ledger);
   const summary = renderAll(root, ledger);
   console.log(`📌 Remembered [${rule.id}] for ${scopeLabel(rule)}: ${rule.text}`);
@@ -165,23 +177,77 @@ function cmdForget(root, positional, flags) {
   console.log(`   ${STALE_NOTE}`);
 }
 
+/** A stale or revisit item in one line, for `nsit pending list`. */
+function itemLines(item, ledger) {
+  const r = ledger.rules.find((x) => x.id === item.ruleId);
+  const head = `  [${item.id}] [${item.ruleId}] ${r ? r.text : item.text}`;
+  if (item.id.startsWith('d')) return [head, `      revisit date ${item.date} reached: still valid? keep / change (rewrite) / expire. Approve keeps it.`];
+  const sug = item.suggestion;
+  const lines = [head, `      stale: ${missingLabel(item.missing)}`];
+  if (sug && sug.action === 'repoint') lines.push(`      repoint (Approve): ${sug.map.map((m) => `${m.from} → ${m.to}`).join(', ')} → "${sug.rule.text}"`);
+  else if (sug && sug.action === 'rewrite') lines.push(`      rewrite (Approve, drafted by a model): "${sug.rule.text}"${sug.rule.scope.paths.length ? ` in ${sug.rule.scope.paths.join(', ')}` : ''}`);
+  else lines.push(`      no suggestion${item.drafting ? ' yet (a rewrite is being drafted)' : ''}: choose repoint <from=to>, rewrite or expire`);
+  return lines;
+}
+
+/**
+ * Applies a choice to a stale (s…) or revisit (d…) item in the ledger: repoint / rewrite (a replacing rule,
+ * `replaces`), expire (status expired), keep (a revisit: the reminder is done). Returns the lines to print.
+ * Throws when the choice can't be applied; nothing is changed then.
+ */
+function applyChoice(ledger, item, action, { git, repo, input = null, map = null, now = new Date() }) {
+  const rule = ledger.rules.find((r) => r.id === item.ruleId);
+  if (!rule || rule.status !== 'active') throw new Error(`Rule ${item.ruleId} is no longer active`);
+  const today = now.toISOString().slice(0, 10);
+  const kindWord = item.id.startsWith('s') ? 'stale' : 'revisit';
+  if (action === 'expire') {
+    const why = kindWord === 'stale' ? `stale: ${missingLabel(item.missing)}` : `revisited on ${today}: no longer valid`;
+    expireRule(ledger, rule.id, { reason: `${why}; expired by the user through the batch`, now });
+    return [`⏹  Expired [${rule.id}]: ${rule.text}. It no longer applies, in this session too.`];
+  }
+  if (action === 'keep') {
+    if (kindWord !== 'revisit') throw new Error(`${item.id} is a stale rule: choose repoint, rewrite or expire`);
+    rule.expiry = null;
+    rule.history.push({ date: today, event: 'revisited', outcome: 'kept' });
+    return [`✅ Kept [${rule.id}]: ${rule.text} (revisited; no more reminder).`];
+  }
+  let draft;
+  if (action === 'repoint') {
+    if (map && map.length) draft = repointRule(rule, map);
+    else if (item.suggestion && item.suggestion.action === 'repoint') draft = item.suggestion.rule;
+    else throw new Error(`No repoint suggested for ${item.id}: give it as from=to, e.g. nsit pending repoint ${item.id} src/old.js=src/new.js`);
+  } else if (action === 'rewrite') {
+    if (input) draft = { why: rule.why, scope: rule.scope, strength: rule.strength, expiry: kindWord === 'revisit' ? null : rule.expiry, check: rule.check, ...input };
+    else if (item.suggestion) draft = item.suggestion.rule;
+    else throw new Error(`No rewrite drafted for ${item.id}: pass the new rule as JSON (--json or stdin)`);
+  } else throw new Error(`Unknown choice ${action}`);
+  const added = addRule(ledger, { ...draft, replaces: [rule.id], role: 'user', via: kindWord }, { git });
+  added.anchors = recordAnchors(repo, added);
+  return [`🔁 Replaced [${rule.id}] with [${added.id}] for ${scopeLabel(added)}: ${added.text}`];
+}
+
 function cmdPending(root, positional, flags) {
-  const [sub = 'list', ...ids] = positional;
+  const [sub = 'list', ...args] = positional;
   const dir = dataDir({ root });
-  const pending = dir ? loadPending(dir, root) : { drafts: [], violations: [] };
-  const known = new Set([...pending.drafts.map((d) => d.pid), ...pending.violations.map((v) => v.vid)]);
+  const pending = dir ? loadPending(dir, root) : { drafts: [], violations: [], stale: [], revisits: [] };
+  const items = [...pending.stale, ...pending.revisits];
+  const choices = ['repoint', 'rewrite', 'expire', 'keep'];
+  const ids = choices.includes(sub) ? args.slice(0, 1) : args;
+  const known = new Set([...pending.drafts.map((d) => d.pid), ...pending.violations.map((v) => v.vid), ...items.map((i) => i.id)]);
   const unknown = ids.filter((p) => !known.has(p));
   if (unknown.length) throw new Error(`Nothing pending with id ${unknown.join(', ')}. See nsit pending list.`);
   const pids = ids.filter((id) => id.startsWith('p'));
   const vids = ids.filter((id) => id.startsWith('v'));
+  const iids = ids.filter((id) => id.startsWith('s') || id.startsWith('d'));
   // No ids: everything. Ids of one kind only: just those.
   const chosen = ids.length ? pending.drafts.filter((d) => pids.includes(d.pid)) : pending.drafts;
   const chosenV = ids.length ? pending.violations.filter((v) => vids.includes(v.vid)) : pending.violations;
-  const nothing = !pending.drafts.length && !pending.violations.length;
+  const chosenI = ids.length ? items.filter((i) => iids.includes(i.id)) : items;
+  const nothing = !pending.drafts.length && !pending.violations.length && !items.length;
 
   if (sub === 'list') {
     if (flags.json) {
-      console.log(JSON.stringify({ drafts: pending.drafts, violations: pending.violations }, null, 2));
+      console.log(JSON.stringify({ drafts: pending.drafts, violations: pending.violations, stale: pending.stale, revisits: pending.revisits }, null, 2));
       return;
     }
     if (nothing) {
@@ -208,27 +274,66 @@ function cmdPending(root, positional, flags) {
         console.log(`  [${v.vid}] ${v.date} ${v.checkpoint} ${v.where}: [${v.ruleId}] ${r ? r.text : '(rule gone)'}`);
       }
     }
+    if (pending.stale.length) {
+      console.log(`${pending.stale.length} stale rule(s): they name code that moved or went away. Repoint / rewrite / expire?`);
+      for (const i of pending.stale) for (const l of itemLines(i, ledger)) console.log(l);
+    }
+    if (pending.revisits.length) {
+      console.log(`${pending.revisits.length} rule(s) to revisit. Still valid? Keep / change / expire.`);
+      for (const i of pending.revisits) for (const l of itemLines(i, ledger)) console.log(l);
+    }
     return;
   }
 
   if (sub === 'discard') {
     const removed = dir ? removePending(dir, root, ids.length ? pids : []) : [];
     const keptLocal = dir && (!ids.length || vids.length) ? keepViolationsLocal(dir, root, vids) : [];
-    if (!removed.length && !keptLocal.length) console.log('Nothing was waiting.');
+    const dismissed = dir && (!ids.length || iids.length) ? dismissItems(dir, root, iids) : [];
+    if (!removed.length && !keptLocal.length && !dismissed.length) console.log('Nothing was waiting.');
     if (removed.length) console.log(`Discarded ${removed.length} captured rule(s); nothing was written. Stop following them in this session.`);
     if (keptLocal.length) {
       console.log(`${keptLocal.length} violation(s) stay on this machine only, not in the ledger. They still count: a broken rule is still checked at edit time.`);
     }
+    if (dismissed.length) console.log(`Left ${dismissed.length} stale / revisit rule(s) as they are; not offered again for 14 days.`);
+    return;
+  }
+
+  if (choices.includes(sub)) {
+    const item = chosenI[0];
+    if (!item || ids.length !== 1) throw new Error(`Usage: nsit pending ${sub} <s1|d1>${sub === 'repoint' ? ' [from=to ...]' : ''}`);
+    const map = sub === 'repoint'
+      ? args.slice(1).map((a) => a.split('=')).filter((p) => p.length === 2 && p[0] && p[1]).map(([from, to]) => ({ from: from.replace(/\/+$/, ''), to: to.replace(/\/+$/, '') }))
+      : null;
+    let input = null;
+    if (sub === 'rewrite') {
+      const raw = typeof flags.json === 'string' ? flags.json : process.stdin.isTTY ? '' : readStdin();
+      if (raw.trim()) {
+        try {
+          input = JSON.parse(raw);
+        } catch {
+          throw new Error('nsit pending rewrite takes the new rule as JSON, on stdin or with --json');
+        }
+      }
+    }
+    const ledger = loadLedger(root);
+    const lines = applyChoice(ledger, item, sub, { git: gitInfo(root), repo: openRepo(root), input, map });
+    saveLedger(root, ledger);
+    const summary = renderAll(root, ledger);
+    removeItems(dir, root, { ids: [item.id] });
+    for (const l of lines) console.log(l);
+    console.log(`   ${budgetLine(summary)}`);
+    console.log(`   ${STALE_NOTE}`);
     return;
   }
 
   if (sub === 'approve') {
-    if (!chosen.length && !chosenV.length) {
+    if (!chosen.length && !chosenV.length && !chosenI.length) {
       console.log('Nothing is waiting for approval.');
       return;
     }
     const ledger = loadLedger(root);
     const git = gitInfo(root);
+    const repo = openRepo(root);
     const saved = [];
     const failed = [];
     for (const d of chosen) {
@@ -236,6 +341,7 @@ function cmdPending(root, positional, flags) {
         // A rule an earlier draft in this batch already replaced isn't replaced twice.
         const replaces = (d.replaces || []).filter((id) => ledger.rules.find((r) => r.id === id && r.status === 'active'));
         const rule = addRule(ledger, { ...d, replaces, role: 'user', via: 'capture' }, { git });
+        rule.anchors = recordAnchors(repo, rule);
         saved.push({ draft: d, rule, replaced: replaces.map((id) => ledger.rules.find((r) => r.id === id)) });
       } catch (err) {
         failed.push({ draft: d, reason: err.message });
@@ -250,30 +356,63 @@ function cmdPending(root, positional, flags) {
       rule.history.push({ date: v.date, event: 'violated', checkpoint: v.checkpoint, where: v.where });
       written.set(rule.id, (written.get(rule.id) || 0) + 1);
     }
+    // Stale and revisit items: each one's suggestion (repoint / drafted rewrite / keep). No suggestion: it waits.
+    const applied = [];
+    const waiting = [];
+    for (const item of chosenI) {
+      const action = item.id.startsWith('d') ? 'keep' : item.suggestion ? item.suggestion.action : null;
+      if (!action) {
+        waiting.push(item);
+        continue;
+      }
+      try {
+        applied.push({ item, lines: applyChoice(ledger, item, action, { git, repo }) });
+      } catch (err) {
+        failed.push({ draft: { pid: item.id }, reason: err.message });
+      }
+    }
     let summary = null;
-    if (saved.length || chosenV.length) {
+    if (saved.length || chosenV.length || applied.length) {
       saveLedger(root, ledger);
       summary = renderAll(root, ledger);
       if (saved.length) removePending(dir, root, saved.map((s) => s.draft.pid));
       if (chosenV.length) removeViolations(dir, root, chosenV.map((v) => v.vid));
+      if (applied.length) removeItems(dir, root, { ids: applied.map((a) => a.item.id) });
     }
     for (const { rule, replaced } of saved) {
       console.log(`📌 Remembered [${rule.id}] for ${scopeLabel(rule)}: ${rule.text}`);
       for (const r of replaced) console.log(`   Replaced [${r.id}]: ${r.text}. It no longer applies, in this session too.`);
     }
+    for (const { lines } of applied) for (const l of lines) console.log(l);
     for (const { draft, reason } of failed) console.log(`   Not saved [${draft.pid}]: ${reason} (still pending)`);
+    for (const item of waiting) {
+      console.log(`   Not changed [${item.id}]: no suggestion for [${item.ruleId}]. Choose: nsit pending repoint ${item.id} <from=to> | rewrite ${item.id} (new rule JSON) | expire ${item.id}`);
+    }
     if (written.size) {
       const parts = [...written.entries()].map(([id, n]) => `[${id}] +${n}`);
       console.log(`📈 Wrote ${chosenV.length} violation(s) into the ledger history: ${parts.join(', ')}.`);
     }
-    if (saved.length) {
+    if (saved.length || applied.length) {
       console.log(`   ${budgetLine(summary)}`);
       console.log(`   ${STALE_NOTE}`);
     }
-    if (failed.length && !saved.length && !chosenV.length) process.exitCode = 1;
+    if (failed.length && !saved.length && !chosenV.length && !applied.length) process.exitCode = 1;
     return;
   }
-  throw new Error('Usage: nsit pending <list|approve|discard> [ids]');
+  throw new Error('Usage: nsit pending <list|approve|discard|repoint|rewrite|expire|keep> [ids]');
+}
+
+/** What session start checks, run now: expired rules, revisit dates, stale rules. */
+function cmdSweep(root) {
+  const dir = dataDir({ root });
+  const found = sweep(root, { dir, draft: false });
+  for (const { rule, reason } of found.expired) console.log(`⏹  Expired [${rule.id}] (${reason}): ${rule.text}`);
+  if (found.backfilled) console.log(`Recorded what ${found.backfilled} older rule(s) point at in the code (anchors).`);
+  const pending = dir ? loadPending(dir, root) : { stale: found.stale, revisits: found.revisits };
+  const n = pending.stale.length + pending.revisits.length;
+  if (n) console.log(`${pending.stale.length} stale rule(s) and ${pending.revisits.length} to revisit wait in the batch: nsit pending list.`);
+  if (!found.expired.length && !n) console.log('No rule expired, went stale or is due for a revisit.');
+  if (found.expired.length) console.log(STALE_NOTE);
 }
 
 function cmdCheck(root, flags) {
@@ -310,11 +449,12 @@ export function main(argv) {
       case 'render': return cmdRender(root);
       case 'pending': return cmdPending(root, positional, flags);
       case 'check': return cmdCheck(root, flags);
+      case 'sweep': return cmdSweep(root);
       case 'where':
         console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
         return;
       default:
-        console.log('Usage: nsit <add|list|forget|render|where|pending|check>  (see the top of lib/cli.mjs)');
+        console.log('Usage: nsit <add|list|forget|render|where|pending|check|sweep>  (see the top of lib/cli.mjs)');
         process.exitCode = command ? 1 : 0;
     }
   } catch (err) {
