@@ -101,6 +101,18 @@ export function validateCheck(check) {
   return { kind: check.kind, pattern, ...(flags ? { flags } : {}) };
 }
 
+/**
+ * A Claude Code session id, or null. Kept in a rule's origin so `claude --resume <id>` can reopen the conversation
+ * the rule came from. It names a local transcript, not a person, so it isn't personal data (D7).
+ */
+export function cleanSessionId(id) {
+  const s = String(id || '').trim();
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/.test(s) ? s : null;
+}
+
+/** The session `nsit` runs in: Claude Code sets CLAUDE_CODE_SESSION_ID for the Bash tool. Null elsewhere. */
+export const sessionFromEnv = (env = process.env) => cleanSessionId(env.CLAUDE_CODE_SESSION_ID);
+
 /** Where a rule came from, in one line: role · date · branch@commit · ticket. */
 export function originLabel(o = {}) {
   const where = [o.branch, o.commit && `@${o.commit}`].filter(Boolean).join('');
@@ -108,7 +120,8 @@ export function originLabel(o = {}) {
 }
 
 /**
- * Adds a rule. `input`: { text, why?, scope?: { paths: [] }, strength?, expiry?, check?, replaces?: [ids], role?, via? }.
+ * Adds a rule. `input`: { text, why?, scope?: { paths: [] }, strength?, expiry?, check?, replaces?: [ids], role?, via?,
+ * session? }. `session` (or a captured draft's `sessionId`) is the Claude Code session it was agreed in, when known.
  * Rules listed in `replaces` are marked replaced, so two contradicting rules never stay active (design D19).
  * Returns the new rule. Throws on invalid or sensitive input; nothing is changed then.
  */
@@ -127,6 +140,7 @@ export function addRule(ledger, input, { now = new Date(), git = {} } = {}) {
     if (old.status !== 'active') throw new Error(`Rule ${id} is already ${old.status}`);
   }
 
+  const session = cleanSessionId(input.session || input.sessionId || git.session);
   const rule = {
     id: newId(ledger),
     text,
@@ -142,6 +156,7 @@ export function addRule(ledger, input, { now = new Date(), git = {} } = {}) {
       branch: git.branch || null,
       commit: git.commit || null,
       ticket: input.ticket || git.ticket || null,
+      ...(session ? { session } : {}),
     },
     status: 'active',
     violations: 0,

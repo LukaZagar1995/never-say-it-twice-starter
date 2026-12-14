@@ -44,6 +44,12 @@ Living record of the design, built by grilling. Settled decisions are numbered (
   - Without a git identity, Claude either commits with `git -c user.name="…" -c user.email=… commit` or stops and asks. Slice 3's command classifier split the quoted name and missed that commit (fixed in slice 5).
   - In `-p` mode Claude approves or discards single items only when it can find the per-id syntax (`nsit pending help`, or the offer itself). The Skill tool is still blocked there.
 
+- Confirmed by running slice 6 (2026-12-14, Claude Code 2.1.331):
+  - The Bash tool gets `CLAUDE_CODE_SESSION_ID`, the same id `claude -p --output-format json` reports as `session_id`. `nsit` reads it to record where a rule was agreed.
+  - `$ARGUMENTS` is filled in before a skill's `` !`command` `` runs: `/rules --open` ran `nsit list --open` in the injection and answered in one turn with no tool call.
+  - `--allowedTools "Bash(nsit:*)"` doesn't cover a heredoc (`nsit add <<'JSON'`) in `-p` mode: the call was denied. `nsit add --json '…'` was allowed.
+  - A skill with `disable-model-invocation: true` still runs when the user types it in `-p` mode.
+
 ## Decisions
 
 ### D1 — Scope: the six scored jobs, centred on the violation loop
@@ -340,6 +346,66 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
   - `PostToolUseFailure` for a call that PreToolUse denied: the trial showed no new failure recorded after the block, but the guard (`DENIED`) is there either way.
 - **Seen in the trial, for later:** Haiku tends to name the fixed function ("call() must refresh…") even when asked to state the lesson for the whole folder. Claude generalised it correctly in the follow-up session and suggested a rewording.
 - **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a pre-commit hook / CI check (slice 6).
+
+### Slice 6 — done (2026-12-14)
+- **The visual `/rules` page** (D14, `lib/page.mjs`).
+  - `/rules --open`, `nsit rules-page [--open]` or `nsit list --open` writes **one self-contained HTML file** to the plugin's data folder (`pages/rules-<project>.html`). Without a data folder it goes to the OS temp folder (`never-say-it-twice/`), never into the project.
+  - `--open` uses `open` on macOS and `xdg-open` elsewhere. If neither works, it prints the path.
+  - **No network:** inline CSS, inline SVG and one small inline script; no fonts, no CDN, no remote scripts. A `Content-Security-Policy` of `default-src 'none'` makes the browser refuse any fetch.
+  - **Rule text is data.** Every string goes through `maskSensitive` and is HTML-escaped. The colon of any `scheme:` is escaped as well, so the file never holds a literal web address, even when a rule names one.
+  - Light and dark mode follow the system. Status colours always come with an icon and a label.
+- **What the page shows, diagrams first:**
+  - summary tiles: rules in force (always loaded vs with their files), rules checked by script and hard rules, times broken (ledger plus this machine), rules that need a look (stale, revisit due), and the always-loaded tokens against the D4 session-start budget of 300, with a meter;
+  - an SVG flow from **where each rule came from** (you, Claude, a failed command, a bug fix, a review) to **the rule** (state, `⛔ hard`, `✓ check`, `N× broken`, `↩ session`, and id · date · branch@commit · ticket) to **where it applies** (whole project first, then each scoped folder);
+  - a lifecycle bar across every rule the ledger kept: active, revisit due, stale, expired, replaced, retired;
+  - how each rule is enforced: hard rules, script checks, prose rules;
+  - a bar per broken rule: ledger and this-machine-only counts, as `nsit list` shows them.
+  - Clicking a rule anywhere opens its card: why, scope, check, expiry, origin and the full dated history, with links to the rules it replaced or that replaced it.
+- **`origin.session`:** `nsit add`, repoint and rewrite record `CLAUDE_CODE_SESSION_ID`. Approve records the session a draft was captured in. Only a plain id (letters, digits, `-`, `_`) is kept. The page shows `claude --resume <id>` with a Copy button. A session id names a local transcript, not a person (D7).
+- **Checks that work without the plugin** (D2 extension, `lib/export.mjs`, `export/check.mjs`; `/export-checks`, `nsit export-checks [--ci] [--apply] [--remove]`):
+  - `nsit export-checks` only previews: what would be written, which rules are checked without Claude, and which are "not checkable without Claude" (prose rules; command rules, since only Claude's commands are seen). The skill shows the preview and asks **Approve / Don't do anything** once. `--apply` writes.
+  - `.claude/never-say-it-twice/check.mjs` is a verbatim copy of `export/check.mjs`. It has no dependencies (imports from `node:` only) and makes no network calls. It reads the committed ledger at each run, so new rules need no re-export.
+  - The script runs each active `forbid-pattern` rule against the *added* lines of the staged diff (`git diff --cached --relative`, the empty tree before the first commit), in files within the rule's scope only. The plugin's own files are skipped. On a violation it prints the rule, why and `file:line`, and exits 1.
+  - `--base <ref>` checks everything since the merge base, for CI. `--list` shows what it checks.
+  - A missing or broken ledger never blocks: exit 0, with a note when the ledger is broken.
+  - Diff parsing and scope globs are copies of `lib/checks.mjs`; a unit test compares the two on the same inputs.
+- **The pre-commit hook:**
+  - It goes where git runs hooks: `core.hooksPath` when set, else the common hooks folder, so worktrees work. Under husky 9 (`.husky/_`) it goes into `.husky/pre-commit`.
+  - No hook yet: a new one. An existing shell hook: our marked block goes right after the shebang, so it runs first and the rest still runs after it. A rerun changes nothing.
+  - **Refused**, and the output says why and gives the line to add by hand: a hook that isn't a shell script (Python, Node), a symlink, a binary, or one managed by the pre-commit framework, lefthook or overcommit. The script is still written.
+  - Without Node the hook prints a note and lets the commit through. `--remove` takes our block out exactly; a hook that only held our block is deleted.
+  - A project in a subfolder of its repository gets the script's path from the repository's top. Real paths are used, so `/var` vs `/private/var` can't break it.
+- **CI, on request only** (`--ci`): `.github/workflows/never-say-it-twice.yml` runs `check.mjs --base origin/<base>` on each pull request (`fetch-depth: 0`, read-only permissions). An existing workflow file that isn't ours is never overwritten.
+- **D4:** nothing here runs on the hot path. The `/rules` skill's description is unchanged, and `/export-checks` is `disable-model-invocation: true`, so neither adds session-start tokens. They cost tokens only when the user runs them: `/rules --open` answers in one line, with no tool call.
+- **Tests:** 140 unit tests (`npm test`), 20 of them new.
+  - The page: escaping (script, attribute and element injection, a hand-planted secret); every lifecycle state; no `http:` / `https:` anywhere, even with a URL in a rule, and no external `src`, `href`, `link`, `@import` or `url(`; the CSP; the resume command present only with a valid session id; violation counts and the budget (over budget too); the empty page.
+  - The CLI: the page written outside the project with `git status` unchanged, `--open` opened or the path printed, the temp-folder fallback; `origin.session` from `nsit add` and from a captured draft.
+  - The standalone script: parity with `lib/checks.mjs`; node-only imports. In temp git repos: blocked, passes once fixed, out-of-scope files ignored, kept and removed lines not counted, the first commit, `--base`, a bad ref, a broken or missing ledger.
+  - The hook: install, rerun, chaining into a shell hook that still runs after ours, removal restoring it byte for byte; refusal for Python, pre-commit-framework, lefthook and symlinked hooks; `core.hooksPath`; husky 9; a project in a subfolder.
+  - CI: only with `--ci`, never overwriting a foreign workflow; the preview writes nothing.
+  - `claude plugin validate solution` passes (warning: author).
+- **Headless run** (`./try-plugin <sample> -p --allowedTools "Bash(nsit:*)"`, a small Node shop in the scratchpad with a `scripts/` folder outside the rule's scope):
+  1. "Run exactly: `nsit add --json '{…"Use the logger in src/log.js, never console.log, in src"…forbid-pattern…}'`". The rule was saved with `origin.session` equal to the run's `session_id`.
+  2. `/rules --open`: "I opened the rules page in your browser (1 rule in force). It's a local file at …/plugins/data/never-say-it-twice-inline/pages/rules-….html", in one turn. The opener was a stand-in (`NSIT_OPEN_CMD`) that recorded the path, so no tab opened in the user's own browser. The page, screenshotted in a browser kept out of the repo, showed the rule with `claude --resume 447cc26f-…`, the saving session's id. The file had no `http:` or `https:`.
+  3. `/export-checks` showed the preview, wrote nothing, and asked Approve / Don't do anything in text. `--continue "Approve"` ran `nsit export-checks --apply`: `check.mjs` and `.git/hooks/pre-commit` were written, and Claude said what to commit and what teammates without the plugin need.
+  4. From the terminal, no Claude: `git commit -m "Add checkout"` with `console.log` in `src/checkout.js` (plus another in `scripts/dev.js`) was **blocked**: `[r9bfe] Use the logger in src/log.js, never console.log, in src · why: stdout is parsed by the log collector · src/checkout.js:2`, exit 1, no commit. After switching to `log(...)`, the same command went through, `scripts/dev.js` included.
+  5. `/export-checks --ci` with the model unable to invoke the skill itself: the typed command still ran. The preview showed the script and hook as already in place, and the workflow as new.
+- **Cost** (this machine, median of 11 runs; only when the user asks):
+
+  | Call | Time | Main-session tokens |
+  |---|---|---|
+  | Session start, prompts, tool calls | unchanged: nothing added to any hook | 0 |
+  | `nsit rules-page` (13 rules, every state; a 37 KB page) | ~100 ms | — |
+  | `/rules --open` | the same, inside the skill's injection | about one line of reply; the list isn't printed |
+  | `nsit export-checks` preview | ~150 ms | the preview, once, when the user runs `/export-checks` |
+  | The git pre-commit hook on a clean commit (Node start, one `git diff`) | ~65 ms | — (no Claude) |
+
+- **Not verified:**
+  - The real `open` launching a browser during the headless run (a stand-in opener recorded the call; `open` itself is the same call). `xdg-open` on Linux.
+  - The GitHub Actions workflow on a real pull request: the `--base` mode it runs is unit-tested against a local branch.
+  - Interactive question buttons: `-p` asks in text.
+- **Seen in the trial, for later:** a first attempt at run 1 used a heredoc and was denied (see the facts above). The capture hook rightly drafted the rule from that prompt as `p1`, since nothing was saved. Once run 1 saved the rule, `p1` was still offered, as a duplicate. It was discarded by hand. The batch could drop drafts that match a rule saved since.
+- **Not yet:** the README (`./check`) and D19's one-time import of existing `CLAUDE.md` lines.
 
 ## Open questions
 
