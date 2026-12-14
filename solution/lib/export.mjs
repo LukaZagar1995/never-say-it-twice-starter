@@ -3,6 +3,9 @@
 //   - a git pre-commit hook that calls it: created, chained into an existing shell hook (ours runs first), or
 //     refused when the hook belongs to a hook manager or isn't a shell script. core.hooksPath and husky are followed.
 //   - on request only, a GitHub Actions workflow running the same script on a pull request's diff.
+//   - on request only (`--merge-driver`, design P11c), a git merge driver for the ledger: a copy of
+//     export/merge-ledger.mjs, a line in .gitattributes (committed) and two keys in this clone's git config
+//     (local: each clone sets them itself; without them git merges the ledger as plain text).
 // The plan is shown first and nothing is written until the user approves (`--apply`). Nothing here runs on the
 // hot path: only when the user asks (D4).
 import fs from 'node:fs';
@@ -16,6 +19,10 @@ export const WORKFLOW_REL = '.github/workflows/never-say-it-twice.yml';
 export const HOOK_START = '# never-say-it-twice:start';
 export const HOOK_END = '# never-say-it-twice:end';
 const SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'export', 'check.mjs');
+export const MERGE_DRIVER_REL = '.claude/never-say-it-twice/merge-ledger.mjs';
+export const MERGE_DRIVER_NAME = 'never-say-it-twice';
+const DRIVER_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'export', 'merge-ledger.mjs');
+export const ATTRIBUTES_LINE = `.claude/never-say-it-twice/ledger.json merge=${MERGE_DRIVER_NAME}`;
 
 const read = (p) => {
   try {
@@ -217,8 +224,41 @@ function planFile(root, rel, content, { ownMarker }) {
 
 // ---- Plan, preview, apply ---------------------------------------------------------------------------------
 
+// ---- The merge driver (P11c) ----------------------------------------------------------------------------------
+
+/** The driver: its script, the .gitattributes line, and this clone's git config. Reads only. */
+export function planDriver(root) {
+  const prefix = (git(['rev-parse', '--show-prefix'], root) || '').trim();
+  const command = `node ${prefix}${MERGE_DRIVER_REL} %O %A %B`;
+  const attrsFile = path.join(root, '.gitattributes');
+  const attrs = read(attrsFile);
+  const has = attrs != null && attrs.split('\n').some((l) => l.trim() === ATTRIBUTES_LINE);
+  const current = git(['config', '--local', '--get', `merge.${MERGE_DRIVER_NAME}.driver`], root);
+  return {
+    script: planFile(root, MERGE_DRIVER_REL, fs.readFileSync(DRIVER_SOURCE, 'utf8'), { ownMarker: 'never-say-it-twice' }),
+    attributes: { rel: '.gitattributes', file: attrsFile, action: has ? 'unchanged' : attrs == null ? 'create' : 'append' },
+    config: { command, action: current === command ? 'unchanged' : current == null ? 'set' : 'update', inGit: git(['rev-parse', '--git-dir'], root) != null },
+  };
+}
+
+function applyDriver(root, d) {
+  if (['create', 'update'].includes(d.script.action)) {
+    fs.mkdirSync(path.dirname(d.script.file), { recursive: true });
+    fs.writeFileSync(d.script.file, d.script.content);
+  }
+  if (d.attributes.action === 'create') fs.writeFileSync(d.attributes.file, ATTRIBUTES_LINE + '\n');
+  if (d.attributes.action === 'append') {
+    const now = read(d.attributes.file) || '';
+    fs.writeFileSync(d.attributes.file, now + (now && !now.endsWith('\n') ? '\n' : '') + ATTRIBUTES_LINE + '\n');
+  }
+  if (d.config.inGit && d.config.action !== 'unchanged') {
+    git(['config', '--local', `merge.${MERGE_DRIVER_NAME}.name`, 'never-say-it-twice ledger, rule by rule'], root);
+    git(['config', '--local', `merge.${MERGE_DRIVER_NAME}.driver`, d.config.command], root);
+  }
+}
+
 /** Everything export-checks would do. Reads only; writes nothing. */
-export function exportPlan(root, { ci = false } = {}) {
+export function exportPlan(root, { ci = false, mergeDriver = false } = {}) {
   const ledger = loadLedger(root);
   const source = fs.readFileSync(SOURCE, 'utf8');
   return {
@@ -226,6 +266,7 @@ export function exportPlan(root, { ci = false } = {}) {
     script: planFile(root, CHECK_SCRIPT_REL, source, { ownMarker: 'never-say-it-twice' }),
     hook: planHook(root),
     ci: ci ? planFile(root, WORKFLOW_REL, workflowContent(), { ownMarker: 'never-say-it-twice' }) : null,
+    driver: mergeDriver ? planDriver(root) : null,
   };
 }
 
@@ -255,6 +296,12 @@ export function describePlan(plan, root, { applied = false } = {}) {
     lines.push(`    To check commits anyway, add this to ${plan.hook.where || 'your pre-commit hook'}: ${plan.hook.manual}`);
   }
   if (plan.ci) lines.push(`  ${plan.ci.rel}: ${VERB[plan.ci.action]}${plan.ci.action === 'refuse' ? `, ${plan.ci.reason}` : ''} (runs on every pull request)`);
+  if (plan.driver) {
+    const d = plan.driver;
+    lines.push(`  ${d.script.rel}: ${VERB[d.script.action]}${d.script.action === 'refuse' ? `, ${d.script.reason}` : ''} (merge driver: merges the ledger rule by rule)`);
+    lines.push(`  .gitattributes: ${{ create: 'new', append: `add "${ATTRIBUTES_LINE}"`, unchanged: 'already names the driver' }[d.attributes.action]}`);
+    lines.push(`  this clone's git config: ${d.config.inGit ? { set: 'new', update: 'update', unchanged: 'already set' }[d.config.action] : 'not a git repository'} merge.${MERGE_DRIVER_NAME}.driver = ${d.config.command}`);
+  }
   lines.push('', `Checked without Claude (${plan.checked.length}):`);
   if (!plan.checked.length) lines.push('  none yet: no rule has a forbid-pattern check. New ones are picked up without exporting again.');
   for (const r of plan.checked) lines.push(`${ruleLine(r)}  /${r.check.pattern}/${r.check.flags || ''}`);
@@ -275,5 +322,6 @@ export function applyPlan(root, plan) {
   }
   // The hook calls the script: install it only when the script is there.
   if (plan.script.action !== 'refuse') writeHook(plan.hook);
+  if (plan.driver && plan.driver.script.action !== 'refuse') applyDriver(root, plan.driver);
   return plan;
 }

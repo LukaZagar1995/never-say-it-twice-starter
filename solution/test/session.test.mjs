@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { emptyLedger, addRule, saveLedger, loadLedger } from '../lib/ledger.mjs';
 import { renderAll } from '../lib/render.mjs';
 import { openRepo } from '../lib/repo.mjs';
-import { recordAnchors } from '../lib/anchors.mjs';
+import { recordAnchors, cacheAnchors, loadAnchorCache } from '../lib/anchors.mjs';
 import { loadPending } from '../lib/pending.mjs';
 import { onSessionStart } from '../lib/session.mjs';
 import { draftRewrites, parseRewrite } from '../lib/redraft.mjs';
@@ -45,17 +45,18 @@ function project(rules = [HTTP], { anchors = true } = {}) {
   git(root, 'add', '-A');
   git(root, 'commit', '-qm', 'init');
   const ledger = emptyLedger();
+  const data = tmp('nsit-data-');
   const head = git(root, 'rev-parse', '--short', 'HEAD');
   const ids = rules.map((r) => {
     const rule = addRule(ledger, r, { git: { branch: 'main', commit: head } });
-    if (anchors) rule.anchors = recordAnchors(openRepo(root), rule);
+    if (anchors) cacheAnchors(data, root, rule, recordAnchors(openRepo(root), rule));
     return rule.id;
   });
   saveLedger(root, ledger);
   renderAll(root, ledger);
   git(root, 'add', '-A');
   git(root, 'commit', '-qm', 'rules');
-  return { root, ids, data: tmp('nsit-data-') };
+  return { root, ids, data };
 }
 
 function start(p, { sid = 's1', extra = {}, PATH } = {}) {
@@ -97,7 +98,11 @@ test('expiry is automatic: merged branch -> rule expired with history, files reg
   const scopedBefore = fs.readdirSync(path.join(p.root, '.claude/rules/never-say-it-twice'));
   assert.equal(scopedBefore.length, 2);
   mergeRedesign(p.root);
+  const ledgerBefore = fs.readFileSync(path.join(p.root, '.claude/never-say-it-twice/ledger.json'), 'utf8');
   const ctx = start(p);
+  // P6: session start never rewrites the ledger. The expiry is one added event file.
+  assert.equal(fs.readFileSync(path.join(p.root, '.claude/never-say-it-twice/ledger.json'), 'utf8'), ledgerBefore);
+  assert.match(fs.readdirSync(path.join(p.root, '.claude/never-say-it-twice/events')).join(), new RegExp(`-${p.ids[1]}-expired-[0-9a-f]{6}\\.json$`));
   assert.match(ctx, new RegExp(`rule ${p.ids[1]} "Leave src/legacy alone" expired \\(redesign is merged into main\\)\\. It no longer applies\\.`));
   assert.match(ctx, /a copy loaded earlier this session is out of date/);
   assert.ok(tokens(ctx) < 80, `${tokens(ctx)} tokens`);
@@ -130,9 +135,9 @@ test('revisit date reached: offered in the batch as keep / change / expire; Appr
   assert.match(list.out, /\[d1\] .*Use the young `zod` schemas/);
   const ok = nsit(p, ['pending', 'approve']);
   assert.equal(ok.status, 0, ok.out);
-  assert.match(ok.out, /Kept \[r[0-9a-f]{4}\].*no more reminder/);
+  assert.match(ok.out, /Kept \[r[0-9a-f]{8}\].*no more reminder/);
   const r = rule(p, p.ids[0]);
-  assert.equal(r.expiry, null);
+  assert.equal(r.revisitedOn, new Date().toISOString().slice(0, 10), 'a revisited event, the rule line unchanged');
   assert.equal(r.history.at(-1).event, 'revisited');
   assert.equal(start(p, { sid: 's3' }), '', 'not offered again');
 });
@@ -143,10 +148,11 @@ test('revisit: change (rewrite) and expire through the batch', () => {
   const changed = nsit(p, ['pending', 'rewrite', 'd1', '--json', JSON.stringify({ text: 'Validate all input with zod schemas' })]);
   assert.equal(changed.status, 0, changed.out);
   const ledger = loadLedger(p.root);
-  assert.equal(ledger.rules[0].status, 'replaced');
-  assert.equal(ledger.rules[1].text, 'Validate all input with zod schemas');
-  assert.equal(ledger.rules[1].expiry, null, 'a changed revisited rule drops the reminder');
-  assert.equal(ledger.rules[1].origin.via, 'revisit');
+  const now = ledger.rules.find((r) => r.status === 'active');
+  assert.equal(rule(p, p.ids[0]).status, 'replaced');
+  assert.equal(now.text, 'Validate all input with zod schemas');
+  assert.equal(now.expiry, null, 'a changed revisited rule drops the reminder');
+  assert.equal(now.origin.via, 'revisit');
 
   const q = project([REVISIT]);
   start(q);
@@ -167,13 +173,14 @@ test('stale after git mv: flagged with a repoint, applied on Approve as a replac
 
   const ok = nsit(p, ['pending', 'approve']);
   assert.equal(ok.status, 0, ok.out);
-  assert.match(ok.out, /Replaced \[r[0-9a-f]{4}\] with \[r[0-9a-f]{4}\]/);
-  const [old, now] = loadLedger(p.root).rules;
+  assert.match(ok.out, /Replaced \[r[0-9a-f]{8}\] with \[r[0-9a-f]{8}\]/);
+  const old = rule(p, p.ids[0]);
+  const now = loadLedger(p.root).rules.find((r) => r.status === 'active');
   assert.equal(old.status, 'replaced');
   assert.equal(now.text, 'All HTTP calls go through `fetchJson` in src/net/http.js');
   assert.equal(now.origin.via, 'stale');
   assert.deepEqual(now.history.map((h) => h.event), ['created', `replaces ${old.id}`]);
-  assert.ok(now.anchors.some((a) => a.kind === 'path' && a.value === 'src/net/http.js'));
+  assert.ok(loadAnchorCache(p.data, p.root)[now.id].anchors.some((a) => a.kind === 'path' && a.value === 'src/net/http.js'));
   assert.equal(loadPending(p.data, p.root).stale.length, 0);
   assert.equal(start(p, { sid: 's2' }), '', 'no longer stale');
 });
@@ -189,7 +196,7 @@ test('stale: explicit repoint, expire, and Don\'t do anything (not offered again
   assert.equal(rule(p, p.ids[0]).status, 'active', 'Approve never guesses');
   const rp = nsit(p, ['pending', 'repoint', 's1', 'src/api/http.js=src/lib/request.js']);
   assert.equal(rp.status, 0, rp.out);
-  assert.equal(loadLedger(p.root).rules[1].text, 'All HTTP calls go through `fetchJson` in src/lib/request.js');
+  assert.equal(loadLedger(p.root).rules.find((r) => r.status === 'active').text, 'All HTTP calls go through `fetchJson` in src/lib/request.js');
 
   const q = project([HTTP]);
   fs.rmSync(path.join(q.root, 'src/api'), { recursive: true });
@@ -231,7 +238,7 @@ test('stale identifier: a background model draft becomes the rewrite Approve app
   assert.equal(item.suggestion.action, 'rewrite');
   const ok = nsit(p, ['pending', 'approve', 's1']);
   assert.equal(ok.status, 0, ok.out);
-  assert.equal(loadLedger(p.root).rules[1].text, 'All HTTP calls go through `getJson` in src/api/http.js');
+  assert.equal(loadLedger(p.root).rules.find((r) => r.status === 'active').text, 'All HTTP calls go through `getJson` in src/api/http.js');
 });
 
 test('rewrite drafts: garbled, empty or sensitive model answers leave no suggestion', () => {
@@ -249,17 +256,19 @@ test('the user rewrites a stale rule by hand', () => {
   start(p);
   const rw = nsit(p, ['pending', 'rewrite', 's1'], JSON.stringify({ text: 'Use the platform fetch with a timeout' }));
   assert.equal(rw.status, 0, rw.out);
-  const [old, now] = loadLedger(p.root).rules;
+  const old = rule(p, p.ids[0]);
+  const now = loadLedger(p.root).rules.find((r) => r.status === 'active');
   assert.equal(old.status, 'replaced');
   assert.equal(now.text, 'Use the platform fetch with a timeout');
   assert.deepEqual(now.scope.paths, ['src/**'], 'unspecified fields come from the old rule');
 });
 
-test('backfill: rules saved before slice 4 get anchors at session start, then go stale like the rest', () => {
+test('anchors for a rule saved elsewhere: worked out at session start into the local cache, then stale like the rest', () => {
   const p = project([HTTP], { anchors: false });
-  assert.equal(rule(p, p.ids[0]).anchors, undefined);
+  assert.equal(loadAnchorCache(p.data, p.root)[p.ids[0]], undefined);
   assert.equal(start(p), '');
-  assert.ok(rule(p, p.ids[0]).anchors.some((a) => a.value === 'src/api/http.js'));
+  assert.equal(git(p.root, 'status', '--porcelain'), '', 'nothing committed was written');
+  assert.ok(loadAnchorCache(p.data, p.root)[p.ids[0]].anchors.some((a) => a.value === 'src/api/http.js'));
   fs.rmSync(path.join(p.root, 'src/api/http.js'));
   assert.match(start(p, { sid: 's2' }), /\[s1\]/);
 });
@@ -291,7 +300,7 @@ test('checkpoint: a commit that moves a file a rule names puts a repoint in the 
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout).hookSpecificOutput;
   assert.equal(out.permissionDecision, undefined, 'never blocks');
-  assert.match(out.additionalContext, /this commit leaves rule r[0-9a-f]{4} stale \(src\/api\/http\.js is gone\)\. It waits in the approval batch as s1 with a repoint to src\/net\/http\.js/);
+  assert.match(out.additionalContext, /this commit leaves rule r[0-9a-f]{8} stale \(src\/api\/http\.js is gone\)\. It waits in the approval batch as s1 with a repoint to src\/net\/http\.js/);
   assert.equal(loadPending(p.data, p.root).stale[0].suggestion.action, 'repoint');
   // Session start finds the same thing: not added twice.
   git(p.root, 'commit', '-qm', 'move http');

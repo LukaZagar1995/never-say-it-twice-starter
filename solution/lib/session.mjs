@@ -3,23 +3,29 @@
 //   1. Expiry: a rule whose agreed end condition is met expires at once (D16: the condition was approved with
 //      the rule). It leaves the generated files, keeps its ledger history, and Claude gets a one-line notice.
 //   2. Revisit dates that came: "still valid? keep / change / expire" items in the approval batch.
-//   3. Anchors: recorded for rules saved before slice 4 (backfill), then checked; a rule whose anchors went
-//      away is a stale item in the batch (repoint / rewrite / expire), with a scripted repoint when git saw the
-//      path move.
+//   3. Anchors: from this machine's cache, worked out for rules that have none yet, then checked; a rule whose
+//      anchors went away is a stale item in the batch (repoint / rewrite / expire), with a scripted repoint when
+//      git saw the path move.
+//   4. Other branches (P8, local refs only, no network): rules this branch adds that another pending branch adds
+//      too, word for word, become "use theirs / merge / keep both / drop mine" items in the batch. After a merge,
+//      rules that may contradict each other are judged by a model in the background (P3).
+// Session start never rewrites the ledger (P6): an expiry is an added event file. The one exception is the
+// one-time conversion of a version 1 ledger (P12).
 // Adds nothing to the session when nothing expired, went stale or is due (D4).
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { projectRoot } from './git.mjs';
-import { loadLedger, saveLedger, ledgerPath, activeRules, expireRule } from './ledger.mjs';
+import { loadLedger, saveLedger, ledgerPath, activeRules, expireRule, ledgerVersionOf, LEDGER_VERSION, LedgerTooNewError } from './ledger.mjs';
 import { renderAll, estimateTokens } from './render.mjs';
 import { openRepo } from './repo.mjs';
 import { checkExpiry, loadTips, saveTips } from './expiry.mjs';
-import { backfillAnchors, identHits, checkAnchors, knownRenames, suggestRepoint } from './anchors.mjs';
+import { attachAnchors, identHits, checkAnchors, knownRenames, suggestRepoint } from './anchors.mjs';
 import {
   loadPending, addItems, removeItems, updateItem, markOffered, pendingContext, FULL,
 } from './pending.mjs';
+import { checkBranches, unjudgedMergedPairs, markJudging, startJudging } from './branches.mjs';
 
 const NESTED_ENV = 'NSIT_NESTED'; // as lib/model.mjs, which isn't imported here: session start stays light
 
@@ -41,16 +47,23 @@ function staleItem(repo, rule, missing, renames) {
 }
 
 /**
- * Runs every session-start check on the project at `root`. Writes the ledger (and regenerates the generated
- * files) only when a rule expired or anchors were backfilled. Returns what it found:
- *   { expired: [{ rule, reason }], stale: [items added], revisits: [items added], drafting: [ids] }.
+ * Runs every session-start check on the project at `root`. Never rewrites the ledger, except to convert a
+ * version 1 ledger once; a rule that expired adds an event file and regenerates the generated files. Returns:
+ *   { expired: [{ rule, reason }], stale: [items added], revisits: [items added], drafting: [ids], converted }.
  * Options: now, dir (the plugin's data folder; without it, nothing goes into the batch), draft (false: no
  * background model call).
  */
 export function sweep(root, { dir = null, now = new Date(), draft = true } = {}) {
-  const result = { expired: [], stale: [], revisits: [], drafting: [], backfilled: 0 };
+  const result = { expired: [], stale: [], revisits: [], drafting: [], backfilled: 0, converted: false };
   const ledger = loadLedger(root);
   const repo = openRepo(root);
+  if (ledger.converted) {
+    // P12: the one-time conversion. Same rules and ids; counts and expiry into events/, anchors into the cache.
+    attachAnchors(ledger, { dir, root });
+    saveLedger(root, ledger);
+    renderAll(root, ledger);
+    result.converted = true;
+  }
   const today = now.toISOString().slice(0, 10);
 
   // 1. Expiry, and 2. revisit dates.
@@ -68,12 +81,12 @@ export function sweep(root, { dir = null, now = new Date(), draft = true } = {})
   }
   saveTips(dir, root, tips);
 
-  // 3. Anchors: backfill once, for rules saved before they were recorded.
-  result.backfilled = backfillAnchors(repo, ledger);
-  if (result.expired.length || result.backfilled) {
-    saveLedger(root, ledger);
+  if (result.expired.length) {
+    saveLedger(root, ledger); // the expired events only: the ledger's bytes don't change
     renderAll(root, ledger);
   }
+  // 3. Anchors: from the cache; worked out (and cached) for rules that have none here yet.
+  result.backfilled = attachAnchors(ledger, { dir, root, repo });
 
   const active = activeRules(ledger);
   const activeIds = new Set(active.map((r) => r.id));
@@ -97,14 +110,32 @@ export function sweep(root, { dir = null, now = new Date(), draft = true } = {})
   // Items that no longer hold: the rule changed or left, the anchor came back, the revisit was handled.
   const dueKeys = new Set(due.map((d) => d.key));
   const findingKeys = new Set(findings);
+  // (Only stale and revisit items: other branches' items are pruned by checkBranches below.)
   removeItems(dir, root, {
     keep: (i) =>
-      activeIds.has(i.ruleId) && (i.id.startsWith('s') ? findingKeys.has(i.key) : dueKeys.has(i.key)),
+      !/^[sd]/.test(i.id) || (activeIds.has(i.ruleId) && (i.id.startsWith('s') ? findingKeys.has(i.key) : dueKeys.has(i.key))),
   });
 
   // A draft that never came back (the background process was stopped): the item just needs a choice.
   for (const s of loadPending(dir, root, { now }).stale) {
     if (s.drafting && now - Date.parse(s.drafting) > 10 * 60e3) updateItem(dir, root, s.id, { drafting: null });
+  }
+
+  // 4. Other pending branches, local refs only, no model (P8): word-for-word duplicates go into the batch now;
+  //    similar pairs wait for the push, where a model judges them. Then pairs of rules that met in a merge (P3).
+  try {
+    checkBranches(root, { dir, now, ledger });
+  } catch {
+    /* fail open */
+  }
+  try {
+    const pairs = unjudgedMergedPairs(root, ledger, dir, now);
+    if (pairs.length && draft) {
+      markJudging(root, dir, pairs, now);
+      result.judging = pairs.length;
+    }
+  } catch {
+    /* fail open */
   }
 
   result.revisits = addItems(dir, root, 'd', due, { now });
@@ -115,6 +146,12 @@ export function sweep(root, { dir = null, now = new Date(), draft = true } = {})
 }
 
 // ---- What Claude is told --------------------------------------------------------------------------------
+
+export const CONVERTED_NOTICE =
+  'never-say-it-twice converted .claude/never-say-it-twice/ledger.json to format 2 (one rule per line; counts in events/), a one-time change to commit with the next commit. Tell the user in one line.';
+
+export const tooNewNotice = (version) =>
+  `never-say-it-twice: this project's rules ledger is format ${version}, newer than this plugin understands. Rules were not checked and nothing was changed. Tell the user in one line to update the never-say-it-twice plugin.`;
 
 /** One line per expired rule, then one line on the CLAUDE.md this session already loaded. */
 export function expiredNotice(expired, caps = FULL) {
@@ -133,12 +170,20 @@ export function expiredNotice(expired, caps = FULL) {
  * SessionStart. Returns the context to add: '' when nothing expired, went stale or is due (D4).
  * Options: now; draft (false: no background model call); spawnDraft (tests).
  */
-export function onSessionStart(input, env = process.env, { now = new Date(), draft = true, spawnDraft = startDrafts } = {}) {
+export function onSessionStart(input, env = process.env, { now = new Date(), draft = true, spawnDraft = startDrafts, spawnJudge = startJudging } = {}) {
   if (env[NESTED_ENV]) return '';
   const root = env.NSIT_ROOT || projectRoot((input && input.cwd) || env.CLAUDE_PROJECT_DIR || process.cwd());
   if (!fs.existsSync(ledgerPath(root))) return '';
   const dir = env.CLAUDE_PLUGIN_DATA || null;
-  const found = sweep(root, { dir, now, draft: draft && !env.NSIT_NO_MODEL });
+  // A ledger newer than this plugin: leave it untouched, check nothing, say so in one line (P12).
+  if (ledgerVersionOf(root) > LEDGER_VERSION) return tooNewNotice(ledgerVersionOf(root));
+  let found;
+  try {
+    found = sweep(root, { dir, now, draft: draft && !env.NSIT_NO_MODEL });
+  } catch (err) {
+    if (err instanceof LedgerTooNewError) return tooNewNotice(err.version);
+    throw err;
+  }
   if (found.drafting.length) {
     try {
       spawnDraft(root, dir, found.drafting, env);
@@ -146,10 +191,17 @@ export function onSessionStart(input, env = process.env, { now = new Date(), dra
       /* fail open: the item just has no drafted rewrite */
     }
   }
+  if (found.judging) {
+    try {
+      spawnJudge(root, dir, env);
+    } catch {
+      /* fail open: asked again at a later session start */
+    }
+  }
   let pending = null;
   if (dir && input && input.session_id) {
     const p = loadPending(dir, root, { now });
-    if ((p.stale.length || p.revisits.length) && !p.offered[input.session_id]) {
+    if ((p.stale.length || p.revisits.length || p.branches.length || p.merged.length) && !p.offered[input.session_id]) {
       markOffered(dir, root, input.session_id, now);
       pending = p;
     }
@@ -157,7 +209,7 @@ export function onSessionStart(input, env = process.env, { now = new Date(), dra
   // Spelled out in full when it fits the budget; fewer, shorter lines when it doesn't.
   let text = '';
   for (const caps of TIGHTER) {
-    text = [expiredNotice(found.expired, caps), pending && pendingContext(pending.drafts, pending.violations, pending, caps)]
+    text = [found.converted ? CONVERTED_NOTICE : '', expiredNotice(found.expired, caps), pending && pendingContext(pending.drafts, pending.violations, pending, caps)]
       .filter(Boolean)
       .join('\n');
     if (estimateTokens(text) <= SESSION_START_BUDGET) break;

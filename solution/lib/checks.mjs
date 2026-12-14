@@ -111,7 +111,9 @@ export function isOwnFile(file) {
   const ledgerDir = LEDGER_REL.slice(0, LEDGER_REL.lastIndexOf('/') + 1);
   return file.startsWith(ledgerDir) || file.startsWith(RULES_DIR_REL + '/');
 }
-const GENERATED_RULE_LINE = /^- .*\[r[0-9a-f]{4}\]$/;
+const GENERATED_RULE_LINE = /^- .*\[r[0-9a-f]{4,8}\]$/;
+/** A rule line the plugin generated into a CLAUDE.md block: the rule's own text, never checked against rules. */
+export const isGeneratedLine = (a) => /(^|\/)CLAUDE\.md$/.test(a.file) && GENERATED_RULE_LINE.test(String(a.text).trim());
 
 // ---- Running the checks ---------------------------------------------------------------------------------
 

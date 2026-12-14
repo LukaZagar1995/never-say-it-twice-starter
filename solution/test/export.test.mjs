@@ -91,7 +91,7 @@ test('a plain git commit with no Claude: blocked by a rule, passes once fixed; o
   const blocked = commit(root, 'greet');
   assert.equal(blocked.status, 1);
   const ledger = JSON.parse(fs.readFileSync(path.join(root, LEDGER_REL), 'utf8'));
-  const logger = ledger.rules[0];
+  const logger = ledger.rules.find((r) => r.text.startsWith('Use the logger'));
   assert.match(blocked.stderr, new RegExp(`\\[${logger.id}\\] Use the logger in src, never console\\.log`));
   assert.match(blocked.stderr, /why: logs go to the collector/);
   assert.match(blocked.stderr, /src\/greet\.js:2 {2}console\.log\("hi"\);/);
@@ -128,7 +128,7 @@ test('the check script: first commit, own files, broken or missing ledger, --lis
 
   const list = check('--list');
   assert.match(list.stdout, /Checked here \(2\)/);
-  assert.match(list.stdout, /Not checkable without Claude \(2\):[\s\S]*Route handlers[\s\S]*Use pnpm/);
+  assert.match(list.stdout, /Not checkable without Claude \(2\):[\s\S]*(Route handlers[\s\S]*Use pnpm|Use pnpm[\s\S]*Route handlers)/);
 
   git(root, 'commit', '-q', '-m', 'base');
   git(root, 'checkout', '-q', '-b', 'feature');
@@ -158,7 +158,7 @@ test('preview writes nothing and lists what is not checkable without Claude', ()
   assert.match(r.stdout, /check\.mjs: new/);
   assert.match(r.stdout, /pre-commit hook \.git\/hooks\/pre-commit: new/);
   assert.match(r.stdout, /Checked without Claude \(2\)/);
-  assert.match(r.stdout, /Not checkable without Claude \(2\):[\s\S]*prose rule[\s\S]*command rule/);
+  assert.match(r.stdout, /Not checkable without Claude \(2\):[\s\S]*(prose rule[\s\S]*command rule|command rule[\s\S]*prose rule)/);
   assert.doesNotMatch(r.stdout, /never-say-it-twice\.yml/, 'CI only on request');
   assert.equal(git(root, 'status', '--porcelain', '--ignored'), before);
   assert.ok(!fs.existsSync(path.join(root, '.git/hooks/pre-commit')));

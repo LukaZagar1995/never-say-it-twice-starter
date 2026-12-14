@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inScope } from './checks.mjs';
 import { projectKey } from './pending.mjs';
+import { revisitDue } from './ledger.mjs';
 
 const GLOB_CHARS = /[*?[{]/;
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -236,7 +237,7 @@ export function checkExpiry(repo, rule, { today, tips = {} } = {}) {
   try {
     switch (e.kind) {
       case 'revisit':
-        return e.date <= today ? { state: 'revisit', reason: `revisit date ${e.date} reached` } : { state: 'ok' };
+        return revisitDue(rule, today) ? { state: 'revisit', reason: `revisit date ${e.date} reached` } : { state: 'ok' };
       case 'branch-merged':
         return branchMerged(repo, rule, { tips });
       case 'path-exists':

@@ -11,17 +11,25 @@
 //   nsit pending rewrite <s1|d1> [--json '<rule>'] replace a stale or revisited rule (the drafted rewrite if none given)
 //   nsit pending expire <s1|d1>                   expire a stale or revisited rule (kept in the ledger as history)
 //   nsit pending keep <d1>                        a revisited rule is still valid: keep it, no more reminder
+//   nsit pending theirs|merge|both|drop <b1>      another branch adds it too: their entry / one wording (--text) / both / drop mine
+//   nsit pending keep <c1> <rule id>              two rules that met in a merge: keep this one, retire the other
+//   nsit pending merge <c1> [--text "…"]          …or replace both with one wording; `both <c1>` keeps both
 //   nsit check [--staged]                         run the scripted checks on the uncommitted (or staged) changes
 //   nsit sweep                                    run the session-start checks now: expiry, revisit dates, stale rules
 //   nsit rules-page [--open]                      the visual rules page: one local HTML file, no network (outside the project)
 //   nsit export-checks [--ci] [--apply]           preview (then write) a check script + pre-commit hook that work without Claude
 //   nsit export-checks --remove                   take never-say-it-twice's part out of the pre-commit hook
+//   nsit export-checks --merge-driver [--apply]   also a git merge driver for the ledger (.gitattributes + git config)
+//   nsit resolve [--ours <id>] [--theirs <id>]    a merge / pull / rebase stopped on the rule files: merge them rule by rule
+//   nsit pr-summary                               the rules this branch adds, changes or retires, for the PR description
+//   nsit branches                                 rules other pending branches add that overlap this branch's
 // Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data, 3 `check` found a violation.
 import fs from 'node:fs';
 import path from 'node:path';
 import { projectRoot, gitInfo } from './git.mjs';
 import {
-  loadLedger, saveLedger, addRule, forgetRule, expireRule, activeRules, ledgerPath, originLabel, sessionFromEnv, LEDGER_REL,
+  loadLedger, saveLedger, addRule, forgetRule, expireRule, keepRevisited, recordViolation, activeRules, ledgerPath,
+  originLabel, sessionFromEnv, LEDGER_REL,
 } from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
@@ -30,7 +38,9 @@ import {
   dismissItems, missingLabel,
 } from './pending.mjs';
 import { openRepo } from './repo.mjs';
-import { recordAnchors, repointRule } from './anchors.mjs';
+import { recordAnchors, repointRule, cacheAnchors, attachAnchors } from './anchors.mjs';
+import { applyBranchChoice, applyMergedChoice, recordDecision, prSummary, checkBranches, ruleSig } from './branches.mjs';
+import { resolveMerge, resolveReport } from './resolve.mjs';
 import { sweep } from './session.mjs';
 import { patternRules, patternViolations, violationReport, isOwnFile } from './checks.mjs';
 import { stagedAdded, workingAdded } from './checkpoint.mjs';
@@ -59,7 +69,10 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--') && ['json', 'reason'].includes(key)) {
+      if (next !== undefined && !next.startsWith('--') && ['ours', 'theirs'].includes(key)) {
+        flags[key] = [...(Array.isArray(flags[key]) ? flags[key] : []), next];
+        i++;
+      } else if (next !== undefined && !next.startsWith('--') && ['json', 'reason', 'text'].includes(key)) {
         flags[key] = next;
         i++;
       } else flags[key] = true;
@@ -109,6 +122,16 @@ function budgetLine(summary) {
   );
 }
 
+/**
+ * Saves the ledger and regenerates the generated files. A format 1 ledger loaded by this command is converted
+ * on the way (P12): its anchors go into this machine's cache first.
+ */
+function persist(root, ledger) {
+  if (ledger.converted) attachAnchors(ledger, { dir: dataDir({ root }), root });
+  saveLedger(root, ledger);
+  return renderAll(root, ledger);
+}
+
 function cmdAdd(root, flags) {
   const raw = typeof flags.json === 'string' ? flags.json : readStdin();
   let input;
@@ -119,7 +142,7 @@ function cmdAdd(root, flags) {
   }
   const ledger = loadLedger(root);
   const rule = addRule(ledger, input, { git: { ...gitInfo(root), session: sessionFromEnv() } });
-  const replaced = (input.replaces || []).map((id) => ledger.rules.find((r) => r.id === id));
+  const replaced = ledger.rules.filter((r) => r.replacedBy === rule.id);
   if (flags['dry-run']) {
     console.log(`Would remember: ${ruleLine(rule).replace(/ \[r[0-9a-f]+\]$/, '')}`);
     console.log(`  applies to: ${scopeLabel(rule)}${rule.expiry ? ` · ${expiryLabel(rule.expiry)}` : ''}`);
@@ -127,9 +150,8 @@ function cmdAdd(root, flags) {
     for (const r of replaced) console.log(`  replaces: ${ruleLine(r)}`);
     return;
   }
-  rule.anchors = recordAnchors(openRepo(root), rule);
-  saveLedger(root, ledger);
-  const summary = renderAll(root, ledger);
+  const summary = persist(root, ledger);
+  cacheAnchors(dataDir({ root }), root, rule, recordAnchors(openRepo(root), rule));
   console.log(`📌 Remembered [${rule.id}] for ${scopeLabel(rule)}: ${rule.text}`);
   for (const r of replaced) console.log(`   Replaced [${r.id}]: ${r.text}. It no longer applies, in this session too.`);
   console.log(`   ${budgetLine(summary)}`);
@@ -189,8 +211,7 @@ function cmdForget(root, positional, flags) {
   if (!id) throw new Error('Usage: nsit forget <id> [--reason "..."]');
   const ledger = loadLedger(root);
   const rule = forgetRule(ledger, id, { reason: typeof flags.reason === 'string' ? flags.reason : '' });
-  saveLedger(root, ledger);
-  const summary = renderAll(root, ledger);
+  const summary = persist(root, ledger);
   console.log(`🗑  Forgot [${rule.id}]: ${rule.text}. It no longer applies, in this session too.`);
   console.log(`   ${budgetLine(summary)}`);
   console.log(`   ${STALE_NOTE}`);
@@ -226,8 +247,7 @@ function applyChoice(ledger, item, action, { git, repo, input = null, map = null
   }
   if (action === 'keep') {
     if (kindWord !== 'revisit') throw new Error(`${item.id} is a stale rule: choose repoint, rewrite or expire`);
-    rule.expiry = null;
-    rule.history.push({ date: today, event: 'revisited', outcome: 'kept' });
+    keepRevisited(ledger, rule.id, { now });
     return [`✅ Kept [${rule.id}]: ${rule.text} (revisited; no more reminder).`];
   }
   let draft;
@@ -242,22 +262,39 @@ function applyChoice(ledger, item, action, { git, repo, input = null, map = null
   } else throw new Error(`Unknown choice ${action}`);
   const added = addRule(ledger, { ...draft, replaces: [rule.id], role: 'user', via: kindWord }, { git: { ...git, session: sessionFromEnv() } });
   added.anchors = recordAnchors(repo, added);
+  cacheAnchors(dataDir({ root: repo.root }), repo.root, added, added.anchors);
   return [`🔁 Replaced [${rule.id}] with [${added.id}] for ${scopeLabel(added)}: ${added.text}`];
 }
+
+/** A b item (another branch adds an overlapping rule) or a c item (two rules met in a merge), for the list. */
+function branchItemLines(item) {
+  if (item.id.startsWith('b')) {
+    const what = { same: 'is the same rule as', narrower: 'overlaps (one is narrower)', contradiction: 'CONTRADICTS' }[item.kind] || 'overlaps';
+    return [
+      `  [${item.id}] yours [${item.mine.id}] "${item.mine.text}" ${what} [${item.theirs.id}] "${item.theirs.text}" on ${item.branch}${item.reason ? ` (${item.reason})` : ''}`,
+      `      theirs (Approve: copy their entry, no merge conflict) | merge${item.merged ? ` ("${item.merged}")` : ' --text "…"'} | both | drop${item.kind === 'contradiction' ? ' · blocks the push until chosen' : ''}`,
+    ];
+  }
+  return [
+    `  [${item.id}] [${item.a.id}] "${item.a.text}" ${item.kind === 'contradiction' ? 'contradicts' : 'repeats'} [${item.b.id}] "${item.b.text}"${item.reason ? ` (${item.reason})` : ''}`,
+    `      keep ${item.id} ${item.a.id} | keep ${item.id} ${item.b.id} | merge${item.merged ? ` ("${item.merged}")` : ' --text "…"'} | both`,
+  ];
+}
+
+const ITEM_CHOICES = ['repoint', 'rewrite', 'expire', 'keep', 'theirs', 'merge', 'both', 'drop'];
 
 function cmdPending(root, positional, flags) {
   const [sub = 'list', ...args] = positional;
   const dir = dataDir({ root });
-  const pending = dir ? loadPending(dir, root) : { drafts: [], violations: [], stale: [], revisits: [] };
-  const items = [...pending.stale, ...pending.revisits];
-  const choices = ['repoint', 'rewrite', 'expire', 'keep'];
-  const ids = choices.includes(sub) ? args.slice(0, 1) : args;
+  const pending = dir ? loadPending(dir, root) : { drafts: [], violations: [], stale: [], revisits: [], branches: [], merged: [] };
+  const items = [...pending.stale, ...pending.revisits, ...pending.branches, ...pending.merged];
+  const ids = ITEM_CHOICES.includes(sub) ? args.slice(0, 1) : args;
   const known = new Set([...pending.drafts.map((d) => d.pid), ...pending.violations.map((v) => v.vid), ...items.map((i) => i.id)]);
   const unknown = ids.filter((p) => !known.has(p));
   if (unknown.length) throw new Error(`Nothing pending with id ${unknown.join(', ')}. See nsit pending list.`);
   const pids = ids.filter((id) => id.startsWith('p'));
   const vids = ids.filter((id) => id.startsWith('v'));
-  const iids = ids.filter((id) => id.startsWith('s') || id.startsWith('d'));
+  const iids = ids.filter((id) => /^[sdbc]/.test(id));
   // No ids: everything. Ids of one kind only: just those.
   const chosen = ids.length ? pending.drafts.filter((d) => pids.includes(d.pid)) : pending.drafts;
   const chosenV = ids.length ? pending.violations.filter((v) => vids.includes(v.vid)) : pending.violations;
@@ -266,7 +303,8 @@ function cmdPending(root, positional, flags) {
 
   if (sub === 'list') {
     if (flags.json) {
-      console.log(JSON.stringify({ drafts: pending.drafts, violations: pending.violations, stale: pending.stale, revisits: pending.revisits }, null, 2));
+      const { drafts, violations, stale, revisits, branches, merged } = pending;
+      console.log(JSON.stringify({ drafts, violations, stale, revisits, branches, merged }, null, 2));
       return;
     }
     if (nothing) {
@@ -302,6 +340,14 @@ function cmdPending(root, positional, flags) {
       console.log(`${pending.revisits.length} rule(s) to revisit. Still valid? Keep / change / expire.`);
       for (const i of pending.revisits) for (const l of itemLines(i, ledger)) console.log(l);
     }
+    if (pending.branches.length) {
+      console.log(`${pending.branches.length} rule(s) this branch adds that another pending branch adds too, or contradicts:`);
+      for (const i of pending.branches) for (const l of branchItemLines(i)) console.log(l);
+    }
+    if (pending.merged.length) {
+      console.log(`${pending.merged.length} pair(s) of rules that met in a merge:`);
+      for (const i of pending.merged) for (const l of branchItemLines(i)) console.log(l);
+    }
     return;
   }
 
@@ -314,31 +360,44 @@ function cmdPending(root, positional, flags) {
     if (keptLocal.length) {
       console.log(`${keptLocal.length} violation(s) stay on this machine only, not in the ledger. They still count: a broken rule is still checked at edit time.`);
     }
-    if (dismissed.length) console.log(`Left ${dismissed.length} stale / revisit rule(s) as they are; not offered again for 14 days.`);
+    if (dismissed.length) console.log(`Left ${dismissed.length} item(s) as they are; not offered again for 14 days (a contradiction with another branch still blocks the push).`);
     return;
   }
 
-  if (choices.includes(sub)) {
+  if (ITEM_CHOICES.includes(sub)) {
     const item = chosenI[0];
-    if (!item || ids.length !== 1) throw new Error(`Usage: nsit pending ${sub} <s1|d1>${sub === 'repoint' ? ' [from=to ...]' : ''}`);
-    const map = sub === 'repoint'
-      ? args.slice(1).map((a) => a.split('=')).filter((p) => p.length === 2 && p[0] && p[1]).map(([from, to]) => ({ from: from.replace(/\/+$/, ''), to: to.replace(/\/+$/, '') }))
-      : null;
-    let input = null;
-    if (sub === 'rewrite') {
-      const raw = typeof flags.json === 'string' ? flags.json : process.stdin.isTTY ? '' : readStdin();
-      if (raw.trim()) {
-        try {
-          input = JSON.parse(raw);
-        } catch {
-          throw new Error('nsit pending rewrite takes the new rule as JSON, on stdin or with --json');
+    if (!item || ids.length !== 1) throw new Error(`Usage: nsit pending ${sub} <id>${sub === 'repoint' ? ' [from=to ...]' : ''}  (nsit pending help)`);
+    const ledger = loadLedger(root);
+    let lines;
+    if (item.id.startsWith('b')) {
+      if (!['theirs', 'merge', 'both', 'drop'].includes(sub)) throw new Error(`${item.id}: choose theirs, merge, both or drop`);
+      lines = applyBranchChoice(ledger, item, sub, { text: typeof flags.text === 'string' ? flags.text : null });
+      recordDecision(dir, root, { key: item.key, choice: sub, mine: item.mine.id, theirs: item.theirs.id, branch: item.branch, theirsSig: ruleSig(JSON.parse(item.theirsLine)) });
+    } else if (item.id.startsWith('c')) {
+      if (!['keep', 'merge', 'both'].includes(sub)) throw new Error(`${item.id}: choose keep <rule id>, merge or both`);
+      const r = applyMergedChoice(ledger, item, sub, { keep: args[1] || null, text: typeof flags.text === 'string' ? flags.text : null, git: { ...gitInfo(root), session: sessionFromEnv() } });
+      if (r.rule) cacheAnchors(dir, root, r.rule, recordAnchors(openRepo(root), r.rule));
+      if (sub === 'both') recordDecision(dir, root, { key: item.key, choice: 'both', mine: item.a.id, theirs: item.b.id, branch: '' });
+      lines = r.lines;
+    } else {
+      if (!['repoint', 'rewrite', 'expire', 'keep'].includes(sub)) throw new Error(`${item.id}: choose repoint, rewrite, expire or keep`);
+      const map = sub === 'repoint'
+        ? args.slice(1).map((a) => a.split('=')).filter((p) => p.length === 2 && p[0] && p[1]).map(([from, to]) => ({ from: from.replace(/\/+$/, ''), to: to.replace(/\/+$/, '') }))
+        : null;
+      let input = null;
+      if (sub === 'rewrite') {
+        const raw = typeof flags.json === 'string' ? flags.json : process.stdin.isTTY ? '' : readStdin();
+        if (raw.trim()) {
+          try {
+            input = JSON.parse(raw);
+          } catch {
+            throw new Error('nsit pending rewrite takes the new rule as JSON, on stdin or with --json');
+          }
         }
       }
+      lines = applyChoice(ledger, item, sub, { git: gitInfo(root), repo: openRepo(root), input, map });
     }
-    const ledger = loadLedger(root);
-    const lines = applyChoice(ledger, item, sub, { git: gitInfo(root), repo: openRepo(root), input, map });
-    saveLedger(root, ledger);
-    const summary = renderAll(root, ledger);
+    const summary = persist(root, ledger);
     removeItems(dir, root, { ids: [item.id] });
     for (const l of lines) console.log(l);
     console.log(`   ${budgetLine(summary)}`);
@@ -371,34 +430,39 @@ function cmdPending(root, positional, flags) {
         failed.push({ draft: d, reason: err.message });
       }
     }
-    // Violations: the rule's count and a history entry, written into the committed ledger only now (D9, D6).
+    // Violations: one `violated` event each (P6), written into the project only now (D9, D6).
     const written = new Map();
     for (const v of chosenV) {
-      const rule = ledger.rules.find((r) => r.id === v.ruleId);
-      if (!rule) continue;
-      rule.violations = (rule.violations || 0) + 1;
-      rule.history.push({ date: v.date, event: 'violated', checkpoint: v.checkpoint, where: v.where });
-      written.set(rule.id, (written.get(rule.id) || 0) + 1);
+      if (!recordViolation(ledger, v)) continue;
+      written.set(v.ruleId, (written.get(v.ruleId) || 0) + 1);
     }
     // Stale and revisit items: each one's suggestion (repoint / drafted rewrite / keep). No suggestion: it waits.
+    // Another branch's rule (b): use theirs, the default. Rules that met in a merge (c): they need a choice.
     const applied = [];
     const waiting = [];
     for (const item of chosenI) {
-      const action = item.id.startsWith('d') ? 'keep' : item.suggestion ? item.suggestion.action : null;
+      if (item.id.startsWith('c')) {
+        waiting.push(item);
+        continue;
+      }
+      const action = item.id.startsWith('b') ? 'theirs' : item.id.startsWith('d') ? 'keep' : item.suggestion ? item.suggestion.action : null;
       if (!action) {
         waiting.push(item);
         continue;
       }
       try {
-        applied.push({ item, lines: applyChoice(ledger, item, action, { git, repo }) });
+        if (item.id.startsWith('b')) {
+          applied.push({ item, lines: applyBranchChoice(ledger, item, 'theirs') });
+          recordDecision(dir, root, { key: item.key, choice: 'theirs', mine: item.mine.id, theirs: item.theirs.id, branch: item.branch });
+        } else applied.push({ item, lines: applyChoice(ledger, item, action, { git, repo }) });
       } catch (err) {
         failed.push({ draft: { pid: item.id }, reason: err.message });
       }
     }
     let summary = null;
     if (saved.length || chosenV.length || applied.length) {
-      saveLedger(root, ledger);
-      summary = renderAll(root, ledger);
+      summary = persist(root, ledger);
+      for (const { rule } of saved) cacheAnchors(dir, root, rule, rule.anchors);
       if (saved.length) removePending(dir, root, saved.map((s) => s.draft.pid));
       if (chosenV.length) removeViolations(dir, root, chosenV.map((v) => v.vid));
       if (applied.length) removeItems(dir, root, { ids: applied.map((a) => a.item.id) });
@@ -410,11 +474,12 @@ function cmdPending(root, positional, flags) {
     for (const { lines } of applied) for (const l of lines) console.log(l);
     for (const { draft, reason } of failed) console.log(`   Not saved [${draft.pid}]: ${reason} (still pending)`);
     for (const item of waiting) {
-      console.log(`   Not changed [${item.id}]: no suggestion for [${item.ruleId}]. Choose: nsit pending repoint ${item.id} <from=to> | rewrite ${item.id} (new rule JSON) | expire ${item.id}`);
+      if (item.id.startsWith('c')) console.log(`   Not changed [${item.id}]: choose nsit pending keep ${item.id} ${item.a.id} | keep ${item.id} ${item.b.id} | merge ${item.id} | both ${item.id}`);
+      else console.log(`   Not changed [${item.id}]: no suggestion for [${item.ruleId}]. Choose: nsit pending repoint ${item.id} <from=to> | rewrite ${item.id} (new rule JSON) | expire ${item.id}`);
     }
     if (written.size) {
       const parts = [...written.entries()].map(([id, n]) => `[${id}] +${n}`);
-      console.log(`📈 Wrote ${chosenV.length} violation(s) into the ledger history: ${parts.join(', ')}.`);
+      console.log(`📈 Wrote ${chosenV.length} violation(s) into the project's rule history (events/): ${parts.join(', ')}.`);
     }
     if (saved.length || applied.length) {
       console.log(`   ${budgetLine(summary)}`);
@@ -424,18 +489,19 @@ function cmdPending(root, positional, flags) {
     return;
   }
   if (['help', '--help', '-h'].includes(sub) || flags.help) {
-    console.log(USAGE.split('\n').filter((l) => /^Usage|nsit pending/.test(l)).join('\n'));
+    console.log(USAGE.split('\n').filter((l) => /^Usage|nsit pending|^ {40,}/.test(l)).join('\n'));
     return;
   }
-  throw new Error('Usage: nsit pending <list|approve|discard|repoint|rewrite|expire|keep> [ids]  (nsit pending help)');
+  throw new Error('Usage: nsit pending <list|approve|discard|repoint|rewrite|expire|keep|theirs|merge|both|drop> [ids]  (nsit pending help)');
 }
 
 /** What session start checks, run now: expired rules, revisit dates, stale rules. */
 function cmdSweep(root) {
   const dir = dataDir({ root });
   const found = sweep(root, { dir, draft: false });
+  if (found.converted) console.log('Converted the ledger to format 2 (one rule per line; counts in events/). Commit the change.');
   for (const { rule, reason } of found.expired) console.log(`⏹  Expired [${rule.id}] (${reason}): ${rule.text}`);
-  if (found.backfilled) console.log(`Recorded what ${found.backfilled} older rule(s) point at in the code (anchors).`);
+  if (found.backfilled) console.log(`Worked out what ${found.backfilled} rule(s) point at in the code (anchors, kept on this machine).`);
   const pending = dir ? loadPending(dir, root) : { stale: found.stale, revisits: found.revisits };
   const n = pending.stale.length + pending.revisits.length;
   if (n) console.log(`${pending.stale.length} stale rule(s) and ${pending.revisits.length} to revisit wait in the batch: nsit pending list.`);
@@ -485,19 +551,52 @@ function cmdExportChecks(root, flags) {
     console.log(`${CHECK_SCRIPT_REL} is left in place; delete it if you no longer want it.`);
     return;
   }
-  const plan = exportPlan(root, { ci: Boolean(flags.ci) });
+  const plan = exportPlan(root, { ci: Boolean(flags.ci), mergeDriver: Boolean(flags['merge-driver']) });
   if (flags.apply) {
     applyPlan(root, plan);
     for (const l of describePlan(plan, root, { applied: true })) console.log(l);
-    const toCommit = [plan.script, plan.ci].filter((f) => f && ['create', 'update'].includes(f.action)).map((f) => f.rel);
+    const driver = plan.driver ? [plan.driver.script, { rel: '.gitattributes', action: plan.driver.attributes.action === 'unchanged' ? 'unchanged' : 'update' }] : [];
+    const toCommit = [plan.script, plan.ci, ...driver].filter((f) => f && ['create', 'update'].includes(f.action)).map((f) => f.rel);
     if (toCommit.length) {
       console.log(`\nCommit ${toCommit.join(' and ')} so teammates get ${toCommit.length > 1 ? 'them' : 'it'}.`);
       console.log(`Git doesn't share hooks: a teammate without the plugin adds \`node ${CHECK_SCRIPT_REL} || exit 1\` to their pre-commit hook${plan.ci ? '' : ', or you add a pull-request check with --ci'}.`);
+      if (plan.driver) console.log(`Git doesn't share its config either: each clone runs \`nsit export-checks --merge-driver --apply\` once, or \`git config merge.never-say-it-twice.driver "${plan.driver.config.command}"\`. Without it the ledger merges as plain text, which usually works too.`);
     }
     if (plan.hook.action === 'refuse' || plan.script.action === 'refuse') process.exitCode = 1;
     return;
   }
   for (const l of describePlan(plan, root)) console.log(l);
+}
+
+/** A merge / pull / rebase stopped on the rule files (P11b): merge them rule by rule and stage them. */
+function cmdResolve(root, flags) {
+  const take = {};
+  for (const side of ['ours', 'theirs']) for (const id of Array.isArray(flags[side]) ? flags[side] : []) take[id] = side;
+  const r = resolveMerge(root, { take });
+  console.log(resolveReport(r));
+  if (r.active && r.ledger === 'conflict') process.exitCode = 1;
+}
+
+/** The PR description section (P5). Nothing printed but a note when the branch changes no rule. */
+function cmdPrSummary(root) {
+  const text = prSummary(root, { dir: dataDir({ root }) });
+  console.log(text || 'This branch adds, changes or retires no project rule.');
+}
+
+/** Other pending branches' rules next to this branch's, by script (no model, local refs; --fetch fetches first). */
+function cmdBranches(root, flags) {
+  const dir = dataDir({ root });
+  const r = checkBranches(root, { dir, fetch: Boolean(flags.fetch), useModel: Boolean(flags.model) });
+  if (!r.scan) {
+    console.log('No default branch found (origin/HEAD, main or master): nothing to compare with.');
+    return;
+  }
+  const mine = r.scan.mine.changes;
+  console.log(`This branch adds ${mine.added.length}, changes ${mine.changed.length} and retires ${mine.retired.length} rule(s) since it left ${r.scan.defaultName}.`);
+  console.log(`Other pending work with rule changes: ${r.scan.sources.map((s) => s.name).join(', ') || 'none'}.`);
+  const items = [...r.contradictions, ...r.duplicates];
+  if (!items.length) console.log(r.pairs.length ? `${r.pairs.length} similar pair(s), none judged the same or contradicting${flags.model ? '' : ' by script (--model asks a model)'}.` : 'No overlapping rule.');
+  for (const i of items) for (const l of branchItemLines(i)) console.log(l);
 }
 
 function cmdRender(root) {
@@ -534,6 +633,9 @@ function dispatch(command, root, flags, positional) {
     case 'sweep': return cmdSweep(root);
     case 'rules-page': return cmdRulesPage(root, flags);
     case 'export-checks': return cmdExportChecks(root, flags);
+    case 'resolve': return cmdResolve(root, flags);
+    case 'pr-summary': return cmdPrSummary(root);
+    case 'branches': return cmdBranches(root, flags);
     case 'where':
       console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
       return;

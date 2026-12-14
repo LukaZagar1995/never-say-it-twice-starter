@@ -1,10 +1,7 @@
 // The model review of prose rules (design D11): rules a script can't check, reviewed by a cheap model against
 // the diff at push / PR time only. Same headless call as capture (lib/model.mjs): Haiku, no tools, NSIT_NESTED=1,
 // secrets masked, about 60 s at most. Only clear findings count; anything unreadable or late means "no findings".
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
-import { callModel } from './model.mjs';
+import { cachedCall } from './model.mjs';
 import { maskSensitive } from './redact.mjs';
 import { inScope } from './checks.mjs';
 
@@ -91,28 +88,8 @@ export function proseReview({ rules, added, dir = null, env = process.env, model
   const { rules: applicable, lines } = reviewScope(rules, added);
   if (!applicable.length || !lines.length) return [];
   const request = reviewRequest(applicable, lines);
-  const key = crypto.createHash('sha1').update(request).digest('hex').slice(0, 20);
-  const cache = dir ? path.join(dir, 'reviews', `${key}.json`) : null;
-  let answer = null;
-  if (cache) {
-    try {
-      answer = JSON.parse(fs.readFileSync(cache, 'utf8')).answer;
-    } catch {
-      answer = null;
-    }
-  }
-  if (answer == null) {
-    const timeout = Number(env.NSIT_REVIEW_TIMEOUT_MS) || REVIEW_TIMEOUT_MS;
-    answer = (model || ((req) => callModel(req, env, { systemPrompt: REVIEW_SYSTEM_PROMPT, timeout })))(request, env);
-    if (answer == null) return [];
-    if (cache) {
-      try {
-        fs.mkdirSync(path.dirname(cache), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(cache, JSON.stringify({ at: new Date().toISOString(), answer: String(answer).slice(0, 20_000) }), { mode: 0o600 });
-      } catch {
-        /* no cache: fine */
-      }
-    }
-  }
+  const timeout = Number(env.NSIT_REVIEW_TIMEOUT_MS) || REVIEW_TIMEOUT_MS;
+  const answer = cachedCall(request, { dir, env, systemPrompt: REVIEW_SYSTEM_PROMPT, timeout, model });
+  if (answer == null) return [];
   return parseFindings(answer, applicable, lines);
 }
