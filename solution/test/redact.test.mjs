@@ -50,3 +50,14 @@ test('assertClean looks into nested objects and throws a clean message', () => {
     (err) => err instanceof SensitiveContentError && !err.message.includes(fake.github)
   );
 });
+
+test('maskSensitive replaces secrets and personal data, keeps the rest', async () => {
+  const { maskSensitive } = await import('../lib/redact.mjs');
+  for (const value of Object.values(fake)) {
+    const out = maskSensitive(`Use ${value} for staging`);
+    assert.ok(!out.includes(value), out);
+    assert.match(out, /\[removed\]/);
+  }
+  assert.equal(maskSensitive('Always use pnpm; see commit 3f9a2b1c'), 'Always use pnpm; see commit 3f9a2b1c');
+  assert.ok(!maskSensitive('mail jane.doe@acme-health.com').includes('jane'));
+});
