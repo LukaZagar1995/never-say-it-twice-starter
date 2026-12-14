@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { projectRoot } from './git.mjs';
-import { loadLedger, saveLedger, ledgerPath } from './ledger.mjs';
+import { loadLedger, ledgerPath } from './ledger.mjs';
+import { addViolations, localViolationCounts } from './pending.mjs';
 import {
   parseDiff, fileAsAdded, patternRules, commandRules, proseRules, editTimeRules, patternViolations,
   commandViolations, editAddedLines, classifyCommand, seedFrom, anchorsFor, violationKey, violationReport,
@@ -200,49 +201,31 @@ export function refreshFastCache(dir, root, ledger, seed) {
 
 // ---- Counting violations --------------------------------------------------------------------------------
 
-function seenPath(dir, sessionId) {
-  const sid = String(sessionId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
-  return dir && sid ? path.join(dir, 'seen', `${sid}.json`) : null;
+/**
+ * The ledger with each rule's `violations` raised by the ones recorded on this machine and not yet written
+ * into it (waiting in the batch, or kept local). Escalation and reports use this; it is never saved.
+ */
+export function withLocalCounts(ledger, dir, root) {
+  const counts = localViolationCounts(dir, root);
+  for (const r of ledger.rules) r.violations = (r.violations || 0) + (counts.get(r.id) || 0);
+  return ledger;
 }
 
 /**
- * Counts each violation once (same rule, file and line text: once per session) in the ledger: the rule's
- * `violations` counter plus a history entry with the date, the checkpoint and where (D9).
- * Returns the violations with each rule's count as it was before, for the report.
+ * Counts each violation (same rule, file and line text: once per session) on this machine, in the approval
+ * batch (D9, D6). The project's files, the ledger included, are not touched: Approve writes them into the
+ * ledger as a `violations` count and a history entry with the date, the checkpoint and where.
  */
 export function recordViolations(root, violations, { checkpoint, dir, sessionId, now = new Date() }) {
-  const sp = seenPath(dir, sessionId);
-  let seen = [];
-  try {
-    seen = sp ? JSON.parse(fs.readFileSync(sp, 'utf8')) : [];
-  } catch {
-    seen = [];
-  }
-  const fresh = [];
-  const keys = new Set(seen);
-  for (const v of violations) {
-    const k = violationKey(v);
-    if (keys.has(k)) continue;
-    keys.add(k);
-    fresh.push(v);
-  }
-  if (!fresh.length) return violations;
-  const ledger = loadLedger(root);
   const date = now.toISOString().slice(0, 10);
-  for (const v of fresh) {
-    const rule = ledger.rules.find((r) => r.id === v.rule.id);
-    if (!rule) continue;
-    rule.violations = (rule.violations || 0) + 1;
-    rule.history.push({
-      date,
-      event: 'violated',
-      checkpoint,
-      where: v.command ? 'command' : `${v.file}${v.line ? `:${v.line}` : ''}`,
-    });
-  }
-  saveLedger(root, ledger);
-  if (sp) writeFile(sp, JSON.stringify([...keys].slice(-500)));
-  return violations;
+  const entries = violations.map((v) => ({
+    ruleId: v.rule.id,
+    date,
+    checkpoint,
+    where: v.command ? 'command' : `${v.file}${v.line ? `:${v.line}` : ''}`,
+    key: violationKey(v),
+  }));
+  return addViolations(dir, root, entries, { sessionId, now });
 }
 
 // ---- The hooks ------------------------------------------------------------------------------------------
@@ -251,18 +234,17 @@ function context(input, env) {
   const cwd = (input && input.cwd) || env.CLAUDE_PROJECT_DIR || process.cwd();
   const root = env.NSIT_ROOT || projectRoot(cwd);
   if (!fs.existsSync(ledgerPath(root))) return null;
-  const ledger = loadLedger(root);
   const dir = env.CLAUDE_PLUGIN_DATA || null;
+  const ledger = withLocalCounts(loadLedger(root), dir, root);
   const seed = loadSeed(dir, root);
   refreshFastCache(dir, root, ledger, seed);
   return { cwd, root, ledger, dir, seed };
 }
 
 function deny(ctx, input, violations, checkpoint) {
-  const reported = violations.map((v) => ({ ...v, rule: ctx.ledger.rules.find((r) => r.id === v.rule.id) || v.rule }));
-  const reason = violationReport(reported, checkpoint); // counts as they were before this one
+  const reason = violationReport(violations, checkpoint); // counts as they were before this one
   recordViolations(ctx.root, violations, { checkpoint, dir: ctx.dir, sessionId: input.session_id });
-  refreshFastCache(ctx.dir, ctx.root, loadLedger(ctx.root), ctx.seed);
+  refreshFastCache(ctx.dir, ctx.root, withLocalCounts(loadLedger(ctx.root), ctx.dir, ctx.root), ctx.seed);
   return denyOutput(reason);
 }
 
@@ -378,7 +360,7 @@ export const isTestingPrompt = (prompt) => {
 export function testingPromptReport(input, { root, dir }) {
   if (!input || !isTestingPrompt(input.prompt)) return '';
   if (!fs.existsSync(ledgerPath(root))) return '';
-  const ledger = loadLedger(root);
+  const ledger = withLocalCounts(loadLedger(root), dir, root);
   const pattern = patternRules(ledger);
   if (!pattern.length) return '';
   const repo = repoFor(input.cwd || root, root);
@@ -387,5 +369,6 @@ export function testingPromptReport(input, { root, dir }) {
   if (!v.length) return '';
   const report = testingReport(v);
   recordViolations(root, v, { checkpoint: 'prompt', dir, sessionId: input.session_id });
+  refreshFastCache(dir, root, withLocalCounts(loadLedger(root), dir, root), loadSeed(dir, root));
   return report;
 }

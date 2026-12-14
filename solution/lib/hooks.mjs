@@ -35,10 +35,14 @@ export function onPrompt(input, env = process.env) {
   } catch {
     /* fail open */
   }
+  // Offered once per session. Violations are left for the next session (or the next capture) rather than
+  // interrupting the session that just recorded them: Claude already told the user when it was blocked.
   const pending = loadPending(dir, root);
-  if (pending.drafts.length && !pending.offered[input.session_id]) {
+  const sid = String(input.session_id).replace(/[^A-Za-z0-9_-]/g, '');
+  const offerViolations = pending.violations.some((v) => v.sessionId !== sid);
+  if ((pending.drafts.length || offerViolations) && !pending.offered[input.session_id]) {
     markOffered(dir, root, input.session_id);
-    out.push(pendingContext(pending.drafts));
+    out.push(pendingContext(pending.drafts, pending.violations));
   }
   return out.join('\n\n');
 }
@@ -105,7 +109,7 @@ export function onStop(input, env = process.env, { model = callModel, now = new 
   if (!drafts.length) return { code: 0 };
   const added = addPending(dir, root, drafts, { sessionId: input.session_id, now });
   markOffered(dir, root, input.session_id, now);
-  return { code: 2, message: rewakeMessage(added) };
+  return { code: 2, message: rewakeMessage(added, loadPending(dir, root, { now }).violations) };
 }
 
 /** Reads the hook's JSON input from stdin. */

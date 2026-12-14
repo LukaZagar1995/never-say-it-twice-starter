@@ -4,9 +4,9 @@
 //   nsit forget <id> [--reason "..."]             retire a rule (kept in the ledger as history)
 //   nsit render                                   regenerate CLAUDE.md's block and the scoped rule files
 //   nsit where                                    print the project folder and ledger path
-//   nsit pending list [--json]                    rules captured from the conversation, waiting for approval
-//   nsit pending approve [p1 p2 ...]              save them (all when no ids are given)
-//   nsit pending discard [p1 p2 ...]              drop them; nothing is written (all when no ids are given)
+//   nsit pending list [--json]                    the batch: captured rules (p1…) and recorded violations (v1…)
+//   nsit pending approve [p1 v1 ...]              save rules, write violations into the ledger (all when no ids)
+//   nsit pending discard [p1 v1 ...]              drop rules; keep violations on this machine only (all when no ids)
 //   nsit check [--staged]                         run the scripted checks on the uncommitted (or staged) changes
 // Exit codes: 0 ok, 1 error, 2 refused because it held a secret or personal data, 3 `check` found a violation.
 import fs from 'node:fs';
@@ -14,7 +14,7 @@ import { projectRoot, gitInfo } from './git.mjs';
 import { loadLedger, saveLedger, addRule, forgetRule, activeRules, ledgerPath, originLabel, LEDGER_REL } from './ledger.mjs';
 import { renderAll, ruleLine, claudeBlock, estimateTokens, PROJECT_RULES_SOFT_CAP } from './render.mjs';
 import { SensitiveContentError } from './redact.mjs';
-import { dataDir, loadPending, removePending } from './pending.mjs';
+import { dataDir, loadPending, removePending, removeViolations, keepViolationsLocal, localViolationCounts } from './pending.mjs';
 import { patternRules, patternViolations, violationReport, isOwnFile } from './checks.mjs';
 import { stagedAdded, workingAdded } from './checkpoint.mjs';
 
@@ -108,6 +108,7 @@ function cmdAdd(root, flags) {
 
 function cmdList(root, flags) {
   const ledger = loadLedger(root);
+  const local = localViolationCounts(dataDir({ root }), root);
   const rules = flags.all ? ledger.rules : activeRules(ledger);
   if (flags.json) {
     console.log(JSON.stringify({ ledger: LEDGER_REL, rules }, null, 2));
@@ -137,7 +138,10 @@ function cmdList(root, flags) {
       const exp = expiryLabel(r.expiry);
       console.log(`      from: ${originLabel(r.origin)}${strength}${exp ? ` · ${exp}` : ''}`);
       const chk = checkLabel(r.check);
-      if (chk || r.violations) console.log(`      ${[chk, r.violations ? `broken ${r.violations} time(s)` : null].filter(Boolean).join(' · ')}`);
+      const here = local.get(r.id) || 0;
+      const total = (r.violations || 0) + here;
+      const broken = total ? `broken ${total} time(s)${here ? ` (${here} on this machine only, not in the ledger yet)` : ''}` : null;
+      if (chk || broken) console.log(`      ${[chk, broken].filter(Boolean).join(' · ')}`);
     }
   }
   const active = activeRules(ledger);
@@ -162,25 +166,30 @@ function cmdForget(root, positional, flags) {
 }
 
 function cmdPending(root, positional, flags) {
-  const [sub = 'list', ...pids] = positional;
+  const [sub = 'list', ...ids] = positional;
   const dir = dataDir({ root });
-  const pending = dir ? loadPending(dir, root) : { drafts: [] };
-  const known = new Set(pending.drafts.map((d) => d.pid));
-  const unknown = pids.filter((p) => !known.has(p));
-  if (unknown.length) throw new Error(`No pending rule ${unknown.join(', ')}. See nsit pending list.`);
-  const chosen = pids.length ? pending.drafts.filter((d) => pids.includes(d.pid)) : pending.drafts;
+  const pending = dir ? loadPending(dir, root) : { drafts: [], violations: [] };
+  const known = new Set([...pending.drafts.map((d) => d.pid), ...pending.violations.map((v) => v.vid)]);
+  const unknown = ids.filter((p) => !known.has(p));
+  if (unknown.length) throw new Error(`Nothing pending with id ${unknown.join(', ')}. See nsit pending list.`);
+  const pids = ids.filter((id) => id.startsWith('p'));
+  const vids = ids.filter((id) => id.startsWith('v'));
+  // No ids: everything. Ids of one kind only: just those.
+  const chosen = ids.length ? pending.drafts.filter((d) => pids.includes(d.pid)) : pending.drafts;
+  const chosenV = ids.length ? pending.violations.filter((v) => vids.includes(v.vid)) : pending.violations;
+  const nothing = !pending.drafts.length && !pending.violations.length;
 
   if (sub === 'list') {
     if (flags.json) {
-      console.log(JSON.stringify({ drafts: pending.drafts }, null, 2));
+      console.log(JSON.stringify({ drafts: pending.drafts, violations: pending.violations }, null, 2));
       return;
     }
-    if (!pending.drafts.length) {
-      console.log('No captured rules are waiting for approval.');
+    if (nothing) {
+      console.log('Nothing is waiting for approval.');
       return;
     }
     const ledger = loadLedger(root);
-    console.log(`${pending.drafts.length} rule(s) captured from the conversation, not saved yet:`);
+    if (pending.drafts.length) console.log(`${pending.drafts.length} rule(s) captured from the conversation, not saved yet:`);
     for (const d of pending.drafts) {
       console.log(`  [${d.pid}] ${d.text}${d.strength === 'block' ? ' · hard rule' : ''}`);
       if (d.why) console.log(`      why: ${d.why}`);
@@ -192,22 +201,30 @@ function cmdPending(root, positional, flags) {
       }
       if (d.quote) console.log(`      from: "${d.quote}"`);
     }
+    if (pending.violations.length) {
+      console.log(`${pending.violations.length} rule violation(s) recorded on this machine, not in the ledger yet:`);
+      for (const v of pending.violations) {
+        const r = ledger.rules.find((x) => x.id === v.ruleId);
+        console.log(`  [${v.vid}] ${v.date} ${v.checkpoint} ${v.where}: [${v.ruleId}] ${r ? r.text : '(rule gone)'}`);
+      }
+    }
     return;
   }
 
   if (sub === 'discard') {
-    const removed = dir ? removePending(dir, root, pids) : [];
-    console.log(
-      removed.length
-        ? `Discarded ${removed.length} captured rule(s); nothing was written. Stop following them in this session.`
-        : 'No captured rules were waiting.'
-    );
+    const removed = dir ? removePending(dir, root, ids.length ? pids : []) : [];
+    const keptLocal = dir && (!ids.length || vids.length) ? keepViolationsLocal(dir, root, vids) : [];
+    if (!removed.length && !keptLocal.length) console.log('Nothing was waiting.');
+    if (removed.length) console.log(`Discarded ${removed.length} captured rule(s); nothing was written. Stop following them in this session.`);
+    if (keptLocal.length) {
+      console.log(`${keptLocal.length} violation(s) stay on this machine only, not in the ledger. They still count: a broken rule is still checked at edit time.`);
+    }
     return;
   }
 
   if (sub === 'approve') {
-    if (!chosen.length) {
-      console.log('No captured rules are waiting for approval.');
+    if (!chosen.length && !chosenV.length) {
+      console.log('Nothing is waiting for approval.');
       return;
     }
     const ledger = loadLedger(root);
@@ -224,22 +241,36 @@ function cmdPending(root, positional, flags) {
         failed.push({ draft: d, reason: err.message });
       }
     }
+    // Violations: the rule's count and a history entry, written into the committed ledger only now (D9, D6).
+    const written = new Map();
+    for (const v of chosenV) {
+      const rule = ledger.rules.find((r) => r.id === v.ruleId);
+      if (!rule) continue;
+      rule.violations = (rule.violations || 0) + 1;
+      rule.history.push({ date: v.date, event: 'violated', checkpoint: v.checkpoint, where: v.where });
+      written.set(rule.id, (written.get(rule.id) || 0) + 1);
+    }
     let summary = null;
-    if (saved.length) {
+    if (saved.length || chosenV.length) {
       saveLedger(root, ledger);
       summary = renderAll(root, ledger);
-      removePending(dir, root, saved.map((s) => s.draft.pid));
+      if (saved.length) removePending(dir, root, saved.map((s) => s.draft.pid));
+      if (chosenV.length) removeViolations(dir, root, chosenV.map((v) => v.vid));
     }
     for (const { rule, replaced } of saved) {
       console.log(`📌 Remembered [${rule.id}] for ${scopeLabel(rule)}: ${rule.text}`);
       for (const r of replaced) console.log(`   Replaced [${r.id}]: ${r.text}. It no longer applies, in this session too.`);
     }
     for (const { draft, reason } of failed) console.log(`   Not saved [${draft.pid}]: ${reason} (still pending)`);
+    if (written.size) {
+      const parts = [...written.entries()].map(([id, n]) => `[${id}] +${n}`);
+      console.log(`📈 Wrote ${chosenV.length} violation(s) into the ledger history: ${parts.join(', ')}.`);
+    }
     if (saved.length) {
       console.log(`   ${budgetLine(summary)}`);
       console.log(`   ${STALE_NOTE}`);
     }
-    if (failed.length && !saved.length) process.exitCode = 1;
+    if (failed.length && !saved.length && !chosenV.length) process.exitCode = 1;
     return;
   }
   throw new Error('Usage: nsit pending <list|approve|discard> [ids]');

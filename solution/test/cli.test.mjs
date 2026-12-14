@@ -102,5 +102,5 @@ test('pending: list, approve some, discard the rest; discard writes nothing', as
   const discard = run2(['discard']);
   assert.match(discard.stdout, /Discarded 1 captured rule\(s\); nothing was written/);
   assert.equal(fs.readFileSync(path.join(root, '.claude/never-say-it-twice/ledger.json'), 'utf8'), before);
-  assert.match(run2(['list']).stdout, /No captured rules are waiting/);
+  assert.match(run2(["list"]).stdout, /Nothing is waiting for approval/);
 });

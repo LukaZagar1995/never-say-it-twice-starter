@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { emptyLedger, addRule, saveLedger, loadLedger } from '../lib/ledger.mjs';
 import { NESTED_ENV } from '../lib/model.mjs';
 import { fastKey } from '../lib/checkpoint.mjs';
+import { loadPending, localViolationCounts, rewakeMessage } from '../lib/pending.mjs';
 import { SAYS_TESTING, TEST_COMMANDS } from './fixtures.mjs';
 
 const solution = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -59,6 +60,14 @@ function run(p, mode, toolInput, { tool = mode === 'bash' ? 'Bash' : 'Write', ex
 }
 const bash = (p, command, opts) => run(p, 'bash', { command }, opts);
 const rulesOf = (p) => loadLedger(p.root).rules;
+/** Violations recorded on this machine (the batch and kept-local ones) for the project's i-th rule. */
+const countOf = (p, i = 0) => localViolationCounts(p.data, p.root).get(p.ids[i]) || 0;
+const lastRecorded = (p) => loadPending(p.data, p.root).violations.at(-1);
+/** Checkpoints never touch the project's files: the ledger is written only when the batch is approved. */
+const assertLedgerUntouched = (p) => {
+  assert.equal(git(p.root, 'status', '--porcelain', '.claude'), '');
+  assert.ok(rulesOf(p).every((r) => !r.violations));
+};
 
 /** A PATH whose `node` records every call, so a test can see whether the shell fast path ran Node. */
 function countingNode() {
@@ -124,12 +133,13 @@ test('commit checkpoint: blocked with the rule and file:line, counted, then allo
   assert.match(out.permissionDecisionReason, new RegExp(`\\[${p.ids[0]}\\] Use the logger in src, never console\\.log`));
   assert.match(out.permissionDecisionReason, /src\/app\.js:2: console\.log\(app\);/);
   assert.match(out.permissionDecisionReason, /why: logs leak user data/);
-  const [r] = rulesOf(p);
-  assert.equal(r.violations, 1);
-  assert.deepEqual(r.history.at(-1), { date: r.history.at(-1).date, event: 'violated', checkpoint: 'commit', where: 'src/app.js:2' });
+  assert.equal(countOf(p), 1);
+  const v = lastRecorded(p);
+  assert.deepEqual({ ruleId: v.ruleId, checkpoint: v.checkpoint, where: v.where, vid: v.vid }, { ruleId: p.ids[0], checkpoint: 'commit', where: 'src/app.js:2', vid: 'v1' });
+  assertLedgerUntouched(p);
 
   assert.equal(bash(p, 'git commit -m "add app log"').permissionDecision, 'deny', 'retrying unchanged is blocked again');
-  assert.equal(rulesOf(p)[0].violations, 1, 'the same violation is counted once per session');
+  assert.equal(countOf(p), 1, 'the same violation is counted once per session');
 
   write(p.root, 'src/app.js', 'export const app = 1;\nlogger.info(app);\n');
   git(p.root, 'add', '-A');
@@ -163,8 +173,9 @@ test('2nd violation: blocked at edit time; hard rules are blocked at edit time f
   assert.equal(again.permissionDecision, 'deny');
   assert.match(again.permissionDecisionReason, /src\/b\.js:2: console\.log\(2\)/);
   assert.match(again.permissionDecisionReason, /broken 1 time\(s\) before/);
-  assert.equal(rulesOf(p)[0].violations, 2);
-  assert.equal(rulesOf(p)[0].history.at(-1).checkpoint, 'edit');
+  assert.equal(countOf(p), 2);
+  assert.equal(lastRecorded(p).checkpoint, 'edit');
+  assertLedgerUntouched(p);
   assert.equal(run(p, 'edit', { file_path: path.join(p.root, 'scripts/x.js'), content: 'console.log(3)\n' }), null, 'out of scope');
   assert.equal(run(p, 'edit', { file_path: file, old_string: 'logger.info(1)', new_string: 'logger.debug(1)' }, { tool: 'Edit' }), null);
 });
@@ -180,7 +191,7 @@ test('local testing: test runners and app starts (seeded from package.json) chec
   assert.equal(bash(p, 'npm install'), null);
   const tool = run(p, 'tool', { action: 'screenshot' }, { tool: 'mcp__Claude_Code_iOS_Simulator__control' });
   assert.match(tool.permissionDecisionReason, /blocked testing/);
-  assert.equal(rulesOf(p)[0].violations, 1, 'one violation, however many checkpoints saw it');
+  assert.equal(countOf(p), 1, 'one violation, however many checkpoints saw it');
   write(p.root, 'src/app.js', 'export const app = 1;\n');
   assert.equal(bash(p, 'npm test'), null);
   assert.equal(run(p, 'tool', { url: 'http://localhost:3000' }, { tool: 'mcp__Claude_Browser__navigate' }), null);
@@ -192,7 +203,7 @@ test('forbid-command: checked on every Bash command, behind the fast path', () =
   const out = bash(p, 'cd web && npm install lodash', { path: node.PATH });
   assert.match(out.permissionDecisionReason, /blocked this command/);
   assert.match(out.permissionDecisionReason, /use a command that keeps the rule/);
-  assert.equal(rulesOf(p)[0].history.at(-1).checkpoint, 'command');
+  assert.equal(lastRecorded(p).checkpoint, 'command');
   const n = node.calls();
   assert.equal(bash(p, 'ls -la', { path: node.PATH }), null);
   assert.equal(node.calls(), n, 'a command without the anchor word skips Node');
@@ -247,7 +258,7 @@ test('prose review at push / PR: a clear finding blocks; same diff reviewed once
   assert.equal(fake.nested(), '1', 'the review runs with NSIT_NESTED=1');
   assert.ok(!fake.request().includes(secret), 'secrets are masked before the model sees the diff');
   assert.match(fake.request(), new RegExp(`${id} \\[src/routes/\\*\\*\\] Keep HTTP handlers thin`));
-  assert.equal(rulesOf(p)[0].history.at(-1).checkpoint, 'push');
+  assert.equal(lastRecorded(p).checkpoint, 'push');
 
   bash(p, 'gh pr create --title "Users" --body "adds users"', { extra });
   assert.equal(fake.calls(), 1, 'push then PR on the same diff: one model call');
@@ -307,9 +318,68 @@ test('prompt: "the feature is done, I\'ll test it" reports broken rules as short
   assert.match(r.stdout, /before testing, the uncommitted changes break 1 project rule/);
   assert.match(r.stdout, /src\/app\.js:2/);
   assert.ok(r.stdout.length / 4 < 150, `${Math.ceil(r.stdout.length / 4)} tokens`);
-  assert.equal(rulesOf(p)[0].history.at(-1).checkpoint, 'prompt');
+  assert.equal(lastRecorded(p).checkpoint, 'prompt');
+  assertLedgerUntouched(p);
   for (const words of SAYS_TESTING) assert.match(prompt(words, 'other').stdout, /before testing/, `shell filter dropped: ${words}`);
   assert.equal(prompt('Rename the button to Save').stdout, '');
   write(p.root, 'src/app.js', 'export const app = 1;\n');
-  assert.equal(prompt('ok, test it').stdout, '', 'nothing broken: nothing added (D4)');
+  assert.doesNotMatch(prompt('ok, test it').stdout, /before testing/, 'nothing broken: no report (D4)');
+});
+
+test('violations go through the batch: offered in the next session, Approve writes the ledger', () => {
+  const p = project();
+  write(p.root, 'src/app.js', 'console.log(1);\n');
+  git(p.root, 'add', '-A');
+  assert.equal(bash(p, 'git commit -m x', { sid: 'a' }).permissionDecision, 'deny');
+  const prompt = (text, sid) =>
+    spawnSync(hook('prompt.sh'), {
+      input: JSON.stringify({ session_id: sid, cwd: p.root, prompt: text }),
+      encoding: 'utf8',
+      cwd: p.root,
+      env: env({ CLAUDE_PLUGIN_DATA: p.data, CLAUDE_PROJECT_DIR: p.root }),
+    }).stdout;
+  assert.equal(prompt('Rename the button', 'a'), '', 'not offered in the session that was just blocked');
+  const offer = prompt('Rename the button', 'b');
+  assert.match(offer, new RegExp(`rule ${p.ids[0]} broken 1× \\(commit src/app\\.js:1\\) \\[v1\\]`));
+  assert.match(offer, /Approve writes them into the ledger history; Don.t keeps them on this machine only/);
+  assert.ok(offer.length / 4 < 150, `${Math.ceil(offer.length / 4)} tokens`);
+  assert.equal(prompt('Rename the button', 'b'), '', 'offered once per session');
+  assertLedgerUntouched(p);
+
+  const nsit = (...args) =>
+    spawnSync(path.join(solution, 'bin', 'nsit'), args, { cwd: p.root, encoding: 'utf8', env: env({ CLAUDE_PLUGIN_DATA: p.data }) });
+  assert.match(nsit('pending', 'list').stdout, /\[v1\] \d{4}-\d{2}-\d{2} commit src\/app\.js:1/);
+  assert.match(nsit('list').stdout, /broken 1 time\(s\) \(1 on this machine only, not in the ledger yet\)/);
+  assert.match(nsit('pending', 'approve').stdout, /Wrote 1 violation\(s\) into the ledger history/);
+  const [r] = rulesOf(p);
+  assert.equal(r.violations, 1);
+  assert.deepEqual(r.history.at(-1), { date: r.history.at(-1).date, event: 'violated', checkpoint: 'commit', where: 'src/app.js:1' });
+  assert.equal(countOf(p), 0, 'moved, not copied: counted once');
+  assert.equal(run(p, 'edit', { file_path: 'src/b.js', content: 'console.log(2)\n' }).permissionDecision, 'deny', 'still escalated');
+});
+
+test("violations through the batch: Don't do anything keeps them on this machine only, still counted", () => {
+  const p = project();
+  write(p.root, 'src/app.js', 'console.log(1);\n');
+  git(p.root, 'add', '-A');
+  bash(p, 'git commit -m x', { sid: 'a' });
+  const nsit = (...args) =>
+    spawnSync(path.join(solution, 'bin', 'nsit'), args, { cwd: p.root, encoding: 'utf8', env: env({ CLAUDE_PLUGIN_DATA: p.data }) });
+  assert.match(nsit('pending', 'discard').stdout, /1 violation\(s\) stay on this machine only/);
+  assertLedgerUntouched(p);
+  assert.equal(countOf(p), 1);
+  assert.equal(loadPending(p.data, p.root).violations.length, 0, 'never offered again');
+  assert.ok(!fs.existsSync(path.join(p.data, 'pending')) || !fs.readdirSync(path.join(p.data, 'pending')).length);
+  assert.equal(run(p, 'edit', { file_path: 'src/b.js', content: 'console.log(2)\n' }, { sid: 'b' }).permissionDecision, 'deny', 'still escalated');
+  assert.equal(countOf(p), 2);
+});
+
+test('the wake-up after capture offers waiting violations in the same batch', () => {
+  const msg = rewakeMessage(
+    [{ pid: 'p1', text: 'Use pnpm.', scope: { paths: [] } }],
+    [{ vid: 'v1', ruleId: 'r1234', checkpoint: 'commit', where: 'src/a.js:3' }, { vid: 'v2', ruleId: 'r1234', checkpoint: 'edit', where: 'src/b.js:1' }]
+  );
+  assert.match(msg, /Use pnpm\. \[p1\]/);
+  assert.match(msg, /rule r1234 broken 2× \(commit src\/a\.js:3, edit src\/b\.js:1\) \[v1 v2\]/);
+  assert.ok(msg.length / 4 < 150);
 });
