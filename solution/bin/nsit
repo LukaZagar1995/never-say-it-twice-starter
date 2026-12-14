@@ -1,0 +1,4 @@
+#!/bin/sh
+# nsit: never-say-it-twice's command line. Needs Node 18+; without it, says so and changes nothing.
+command -v node >/dev/null 2>&1 || { echo "never-say-it-twice needs Node.js 18 or later; nothing was changed." >&2; exit 1; }
+exec node "$(dirname "$0")/../lib/cli.mjs" "$@"

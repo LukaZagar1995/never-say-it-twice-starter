@@ -1,0 +1,8 @@
+{
+  "name": "never-say-it-twice",
+  "private": true,
+  "type": "module",
+  "description": "Scripts for the never-say-it-twice Claude Code plugin. No dependencies.",
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test test/*.test.mjs" }
+}
