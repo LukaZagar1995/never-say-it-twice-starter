@@ -1,6 +1,9 @@
 {
-  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, and check them at commit, push, PR and local testing.",
+  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, check them at commit, push, PR and local testing, and at session start expire rules whose end condition is met and flag rules that went stale.",
   "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session.sh\"", "timeout": 10 }] }
+    ],
     "UserPromptSubmit": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/prompt.sh\"", "timeout": 10 }] }
     ],

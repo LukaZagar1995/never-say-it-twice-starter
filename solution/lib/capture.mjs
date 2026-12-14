@@ -4,7 +4,7 @@
 //   - extractionRequest() / parseModelOutput() / cleanDrafts(): around the one background model call.
 // No model call and no network here; everything is pure and unit-tested.
 import { findSensitive, maskSensitive } from './redact.mjs';
-import { addRule, activeRules, validateCheck, EXPIRY_KINDS, STRENGTHS } from './ledger.mjs';
+import { addRule, activeRules, validateCheck, EXPIRY_KINDS, STRENGTHS, DEPENDENCY_CONDITION } from './ledger.mjs';
 
 // Phrasing that usually states a standing rule or convention. Kept in step with the coarser shell filter in
 // hooks/prompt.sh, which must let through everything these match (a unit test checks it).
@@ -131,6 +131,7 @@ function validExpiry(e) {
   const need = { revisit: 'date', 'branch-merged': 'branch', 'path-exists': 'path', 'path-gone': 'path', dependency: 'package' };
   if (!e[need[e.kind]]) return null;
   if (e.kind === 'revisit' && !/^\d{4}-\d{2}-\d{2}$/.test(e.date)) return null;
+  if (e.kind === 'dependency' && !DEPENDENCY_CONDITION.test(String(e.condition || 'present').replace(/\s+/g, ''))) return null;
   return e;
 }
 

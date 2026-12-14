@@ -40,9 +40,10 @@ export function onPrompt(input, env = process.env) {
   const pending = loadPending(dir, root);
   const sid = String(input.session_id).replace(/[^A-Za-z0-9_-]/g, '');
   const offerViolations = pending.violations.some((v) => v.sessionId !== sid);
-  if ((pending.drafts.length || offerViolations) && !pending.offered[input.session_id]) {
+  const found = pending.stale.length || pending.revisits.length;
+  if ((pending.drafts.length || offerViolations || found) && !pending.offered[input.session_id]) {
     markOffered(dir, root, input.session_id);
-    out.push(pendingContext(pending.drafts, pending.violations));
+    out.push(pendingContext(pending.drafts, pending.violations, pending));
   }
   return out.join('\n\n');
 }
@@ -109,7 +110,8 @@ export function onStop(input, env = process.env, { model = callModel, now = new 
   if (!drafts.length) return { code: 0 };
   const added = addPending(dir, root, drafts, { sessionId: input.session_id, now });
   markOffered(dir, root, input.session_id, now);
-  return { code: 2, message: rewakeMessage(added, loadPending(dir, root, { now }).violations) };
+  const after = loadPending(dir, root, { now });
+  return { code: 2, message: rewakeMessage(added, after.violations, after) };
 }
 
 /** Reads the hook's JSON input from stdin. */
