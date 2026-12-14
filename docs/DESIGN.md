@@ -409,4 +409,34 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
 
 ## Open questions
 
-None.
+### Parallel branches (grilling started 2026-12-14)
+**Fact, from a test merge:** two branches from the same base each add one rule with `nsit add`. Merging both into `main` conflicts in `.claude/never-say-it-twice/ledger.json` (both append to the end of one `rules` array) and in the generated `CLAUDE.md` block. Even after the conflicts are resolved by hand, two contradicting rules from the two branches ("use fetch; never axios" and "use axios") would both stay active: git can't see that conflict.
+
+Other committed writes that cause the same problem: session-start anchor backfill and expiry, and approved violation counts. All of them rewrite `ledger.json` on whichever branch the session is on.
+
+**The goal (user, round 1):** people work in parallel worktrees and branches. When several pending PRs add the same or a very similar rule, catch it and fix it *before* they are merged.
+
+Settled in round 1:
+- **P1 — Keep one ledger file.** No one-file-per-rule layout.
+- **P2 — Keep the `CLAUDE.md` block.** No one-generated-file-per-rule: more files would cost tokens and loading time.
+- **P3 — Contradictions are checked twice:** at push / PR against the default branch's rules (blocks the push, showing both rules), and at session start after a merge (batch item: keep A / keep B / merge into one). Both use a background model call.
+- **P4 — Rules travel with their branch.** A rule applies only on its branch until merged; no syncing between branches.
+- **P5 — The PR is the team's approval.** The batch approves a rule into your branch; the team approves it in PR review. `nsit pr-summary` lists the rules a branch adds, changes or retires, and Claude puts it in the PR description at `gh pr create`.
+- **P6 — Frequently changing data stays out of the rule entries.** Violations and expiry are add-only event files in `.claude/never-say-it-twice/events/`, and counts are worked out from them. A rule's anchors are worked out when it's saved and otherwise cached on the machine. Session start no longer rewrites committed files.
+- **P7 — Longer ids.** 8 hex characters are stored; a short prefix is accepted wherever it's unambiguous.
+
+Settled in round 2:
+- **P8 — Other pending work is found through git, not GitHub.** Every branch not merged into the default branch counts: local branches, which include other worktrees, and `origin/*` branches. For each, the rules it added since its merge-base are read from its ledger. At push / PR the plugin runs `git fetch` first; at session start it compares only with what's already local, with no network. No GitHub API.
+- **P9 — "Very similar" is decided in two steps.** A script finds candidates: rules with overlapping scope and identical or nearly identical normalised wording. A model judges only those candidates, at push / PR only, as one of: same rule, narrower version, contradiction, or unrelated. Rules whose scopes don't overlap are never compared.
+- **P10 — Fixing it before merge happens on your own branch.** A duplicate goes to the batch with these choices: **use theirs** (the default: copy their entry exactly, same id and origin, so both PRs make the identical change and git doesn't conflict), **merge into one wording** (the PR summary notes it for the other branch), **keep both** (recorded, never asked again), or **drop mine**. A contradiction blocks the push until one of these is chosen.
+- **P11 — Git conflicts in the single ledger.** (a) Rules are stored sorted by id, one rule per line, so different additions usually merge cleanly, even in the GitHub web interface. (b) `nsit resolve` merges two ledgers rule by rule, regenerates the `CLAUDE.md` block and marks them resolved. Claude runs it when a merge, pull or rebase stops on those files; people can run it in a terminal. (c) An optional git merge driver, installed with approval through `/export-checks`. A conflict reported on github.com is resolved locally with `nsit resolve`.
+
+Settled in round 3:
+- **P12 — Converting existing ledgers, marked as a breaking change.** When the plugin updates, the ledger is converted once, automatically, at the first session start. Existing rules keep their ids, new rules get 8-character ids, and stored violation and expiry data moves into event files. It's one ordinary change, visible in the PR. Because older plugin versions can't read the new format, this is marked as a **breaking change**:
+  - the ledger's `version` goes to 2;
+  - the plugin version goes up as a breaking release: from 0.1.0 to 0.2.0, since before 1.0 a breaking change raises the middle number (`plugin.json`, and the marketplace entry if it carries a version);
+  - the README notes it.
+
+  An older plugin that finds a ledger newer than it understands leaves it untouched and says "update the plugin", instead of rewriting it.
+
+The parallel-branch design has no open questions left. It will be built as slice 7.
