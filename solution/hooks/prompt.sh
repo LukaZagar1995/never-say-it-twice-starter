@@ -1,6 +1,7 @@
 #!/bin/sh
 # UserPromptSubmit fast path (design D3, D8, D10). Plain shell: exits at once, adding nothing, unless the prompt
-# has rule-like words, a captured batch is waiting, or the user is about to test in a project with rules.
+# has rule-like words, says something broke (a later commit is then a bug fix, D18), a captured batch is waiting,
+# or the user is about to test in a project with rules.
 # Only then does Node run. Never blocks the prompt.
 [ -n "$NSIT_NESTED" ] && exit 0          # inside our own background `claude -p`: nothing to do
 [ -n "$CLAUDE_PLUGIN_DATA" ] || exit 0
@@ -18,7 +19,7 @@ if [ -z "$waiting" ]; then
   prompt=$(printf '%s' "$input" | grep -oE '"prompt" *: *"([^"\\]|\\.)*"')
   # Coarse filter on the prompt field only; lib/capture.mjs makes the precise decision.
   if ! printf '%s' "$prompt" | LC_ALL=C grep -qiE \
-    "always|never|don.{0,3}t|do not|from (now|here) on|going forward|this (project|repo|codebase|code base|app|monorepo)|our (project|repo|codebase|code base|app|monorepo)|we (use|prefer|avoid|stick|keep)|our (convention|rule|standard|style)|instead of|prefer|avoid|stop using|make sure|must|remember (that|to)|(^|[^a-z])use [a-z]"; then
+    "always|never|don.{0,3}t|do not|from (now|here) on|going forward|this (project|repo|codebase|code base|app|monorepo)|our (project|repo|codebase|code base|app|monorepo)|we (use|prefer|avoid|stick|keep)|our (convention|rule|standard|style)|instead of|prefer|avoid|stop using|make sure|must|remember (that|to)|(^|[^a-z])use [a-z]|(^|[^a-z])bugs?([^a-z]|$)|broke|regression|(stopped|not) working"; then
     # About to test ("test it", "the feature is done")? Only matters when the project has rules (design D10).
     d=${CLAUDE_PROJECT_DIR:-$PWD}
     while [ ! -f "$d/.claude/never-say-it-twice/ledger.json" ]; do

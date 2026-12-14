@@ -37,6 +37,13 @@ Living record of the design, built by grilling. Settled decisions are numbered (
   - A scoped rule file deleted by the SessionStart hook never loads in that session.
   - In `-p` mode `nsit` runs only with `--allowedTools "Bash(nsit:*)"`. Without it, Claude asks for the permission and stops. An interactive user approves it at the prompt.
 
+- Confirmed by running slice 5 (2026-12-14, Claude Code 2.1.331):
+  - A Bash command that exits non-zero fires `PostToolUseFailure` with `error: "Exit code N\n<output>"` and `is_interrupt`. One that exits 0 fires `PostToolUse` with `tool_response: {stdout, stderr, interrupted}`.
+  - Claude often pipes a command into a viewer (`npm test 2>&1 | tail -40`). The pipeline then exits 0, so `PostToolUseFailure` never fires: the output has to be read.
+  - Claude chains extra steps around the real command: `ls && cat package.json; npm test 2>&1 | tail -40`, or `git add … && git commit … && git log --oneline -1`. The last segment isn't always the one that did the work.
+  - Without a git identity, Claude either commits with `git -c user.name="…" -c user.email=… commit` or stops and asks. Slice 3's command classifier split the quoted name and missed that commit (fixed in slice 5).
+  - In `-p` mode Claude approves or discards single items only when it can find the per-id syntax (`nsit pending help`, or the offer itself). The Skill tool is still blocked there.
+
 ## Decisions
 
 ### D1 — Scope: the six scored jobs, centred on the violation loop
@@ -273,6 +280,65 @@ Generated files are rewritten whole from the ledger, never appended to. A new ru
   - Whether Claude Code reads `CLAUDE.md` before or after the SessionStart hook regenerates it. The notice covers both cases.
   - The background draft inside a real interactive session: it was run by hand (~6 s, a sensible rewrite) and unit-tested with a stand-in model.
   - Interactive question buttons: `-p` shows the choices in text.
+- **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a pre-commit hook / CI check (slice 6).
+
+### Slice 5 — done (2026-12-14)
+- **Process failures** (D18.1, `lib/lessons.mjs`, `hooks/posttool.sh` + `posttool.mjs`): `PostToolUseFailure` and `PostToolUse` hooks on Bash, a plain-shell fast path in front of Node, failing open. They never add context and never block.
+  - **A failure** is recorded locally in `${CLAUDE_PLUGIN_DATA}/failures/<session>.json`, masked, and deleted after a day. Each record holds the command, its intent and the first telling line or two of the error.
+  - **Not recorded:** interrupted calls (`is_interrupt`), look-arounds (`grep`, `ls`, `cat`, `git status` / `log` / `diff`…), network errors, calls a hook denied (so a blocked command never turns into a second lesson), and this machine's own setup (no git identity, signing, SSH keys).
+  - **The command doing the work** is the last segment that is neither setup (`cd`, `export`, `source`, `git add`) nor a look-around, with redirections and viewer pipes left out. So `git add x && git commit … && git log -1` is the commit, and `ls && cat package.json; npm test 2>&1 | tail -40` is `npm test`.
+  - **Soft failures:** when that command was piped into a viewer and the output says it failed (`ERR_…`, `ELIFECYCLE`, `command not found`, `Traceback`, `exit code N`…), the `PostToolUse` call counts as a failure.
+  - **Pairing:** a later success in the same session for the same job, done differently, marks the turn. "The same job" means the same tool family (npm / pnpm / yarn / bun, python / python3, npx / `pnpm exec`…) and the same words that aren't flags. Flags, flag values, env assignments and setup steps may differ: `npm test` → `pnpm test`, `python x.py` → `python3 x.py`, `npm run build` → `NODE_OPTIONS=… npm run build`, `pytest` → `pytest -p no:cacheprovider`.
+  - **No pair:** a plain retry that works (flaky), the same command working after a code fix, a typo fix (one word a letter or two apart), and a fix that only adds a bypass (`--no-verify`, `--force`, `--skip-…`, `HUSKY=0`; D16). These clear the failure without a lesson.
+  - **Keeps failing:** the same command failing twice with no fix marks the turn once per project. If it still fails when the turn ends, it is offered as "This keeps failing: want a rule for it?", with no check.
+- **Bugs** (D18.2): the signals are local only.
+  - A commit typed `fix:` / `bugfix:` / `hotfix:` (with an optional scope or `!`), a branch with `fix/`, `bugfix/` or `hotfix/` in it (a ticket key in it is kept), or the user saying "there's a bug", "this broke", "regression" or "stopped working". The slice 2 prompt filter flags the session; a commit later in that session counts as the fix.
+  - After the commit goes through (`PostToolUse`, so the fix commit exists and nothing is blocked), the turn is marked once per commit.
+  - At Stop the background step reads the fix: the files it touched (without the plugin's own files and `CLAUDE.md`) and its diff, masked and cut to 6,000 characters. It also reads the last few messages.
+  - The lesson's scope is computed by script, not by the model: the folders of the source files the fix touched (`src/auth/**`), the file itself at the top level, or test folders only when nothing else changed. More than five folders become their common folder.
+  - The text gets "see fix <sha>" when the model leaves it out. The fix commit, its branch and ticket become the rule's origin (`role: bug-fix`, `via: lesson`). There is no regression-test proposal: the lesson is the result.
+- **The draft** reuses slice 2's Stop extraction (`lib/hooks.mjs` `onStop`). Rule capture and lessons share one marked turn and one wake-up. Each lesson is one Haiku call through `lib/model.mjs` (no tools, masked, `NSIT_NESTED`), at most three a turn, with its own system prompt. It is cleaned by the same `cleanDrafts` as captured rules and then goes through the normal batch (D6). The script decides what it can check:
+  - **Failed-then-worked:** a `forbid-command` check is kept only if it matches every failed command and not the one that worked. Otherwise the script's own `(^|[;&|(]\s*)npm\s` is used when the fix swapped the program (in the trial Haiku proposed `pnpm`, which would have blocked the fix; the script's check replaced it).
+  - **Bug fix:** a `forbid-pattern` check is kept only if it matches a line the fix removed and none it added.
+  - **Scope:** a failure inside a subfolder (`cd packages/web && npm test`) gives a lesson scoped to that folder. The slice 3 PreToolUse check now applies a folder-scoped `forbid-command` only in its folder.
+- **After approval** it is an ordinary rule. The slice 3 check blocks the known-bad command and cites the lesson (`[id] text … from: failed-command · date · branch@commit`). A scoped lesson loads through the generated `.claude/rules/never-say-it-twice/*.md` file. `nsit pending list` shows where each lesson came from. The offer, `nsit help` and `nsit pending help` show the per-id `approve` / `discard` commands.
+- **Tests:** 120 unit tests (`npm test`), 21 of them new:
+  - recording and masking; intent and "same job";
+  - the failed-then-worked pairing (pnpm, python3, env setup, a missing flag, the piped `| tail` form);
+  - ignoring interrupted, exploratory, network, denied and machine-setup failures, retries, typos and bypasses;
+  - the "keeps failing" offer (once per project, dropped when the command works again);
+  - fix-commit, fix-branch and "there's a bug" detection, including `git -c user.name="A B" commit`;
+  - scope from the touched files; check verification;
+  - the lesson draft end to end with a stand-in `claude` (nested, masked diff);
+  - Approve, then the `forbid-command` block (and no new failure from the block itself);
+  - a folder-scoped command lesson;
+  - the fast path never starting Node when nothing applies;
+  - failing open (nested, no data folder, no Node, failing or garbled model, broken state);
+  - the offer's size.
+  - `claude plugin validate solution` passes (warning: icon).
+- **Headless run** (`./try-plugin <sample> -p`, a small pnpm-only Node shop in the scratchpad: `scripts/only-pnpm.js` exits with `ERR_PNPM_ONLY` unless pnpm runs it, plus `src/auth/client.js` with a planted bug where the 401 retry reuses the stale token). Both runs were repeated on fresh copies with the final code, with the same results.
+  1. "Run the test suite with npm test. If it fails, work out how this project runs its tests…": Claude ran `npm test 2>&1 | tail -40` (a soft failure), then `pnpm test`. The Stop hook woke it, and it offered "This project uses pnpm, not npm: `npm test` fails with ERR_PNPM_ONLY…", noting the rule would block the failing command. `--continue "Approve"` saved it with `origin.role: failed-command`, `via: lesson` and the `npm` check. In a new session, "Run exactly this command and nothing else: npm test" was denied, and Claude cited rule [r6274] and offered `pnpm test` or changing the rule.
+  2. "There's a bug: after a 401 the API client retries with the same stale token… fix it… commit with a fix: message." Claude fixed `call()` and committed `fix: …`; after the wake-up it offered a lesson scoped to `src/auth/**` with "see fix 5f8a5f0". On the first pass Claude worked around the missing git identity with `git -c …`. That produced a second, machine-specific lesson ("commit with `git -c user.email=…`") and exposed both the quoted-`-c` classifier bug and the look-around problem. Machine setup is now ignored; on the rerun only the bug lesson came. After Approve (`role: bug-fix`, commit `5f8a5f0`, scoped file only), a new session was asked to add `remove(api, path)` to `src/auth/client.js` and say which rules applied. It awaited `refresh(api)` before the retry and cited [r1bbf] from the scoped rule file and fix 5f8a5f0.
+  3. Extra: on the first pass, "approve p2 only, discard p1" failed in `-p` mode. The Skill tool was blocked and nothing showed the per-id syntax. With `nsit pending help` and `[ids]` in the offer, Claude ran `nsit pending approve p2` and `discard p1`.
+- **Cost against D4** (this machine, median of 40 runs, noisy: a bare `sh` that reads stdin took ~5–24 ms; tokens ≈ characters / 4):
+
+  | Call | Extra time | Main-session tokens |
+  |---|---|---|
+  | Command that works, no failure recorded (almost every call) | ~4–10 ms (shell only) | 0 |
+  | Failure of a look-around (`grep`, `git status`) or an interrupted call | ~4–12 ms (shell only) | 0 |
+  | A failed command, recorded | ~65–72 ms (Node; one `git rev-parse`) | 0 |
+  | Any later command after a failure that can't fix it (`ls` after `npm test`) | ~4.5 ms (the shell checks the failed command's family) | 0 |
+  | The fix (`pnpm test` after `npm test`), or a piped command whose output failed | ~60–64 ms | 0 |
+  | A commit that isn't a fix | ~80–86 ms (three `git` calls) | 0 |
+  | A fix commit (marks the turn) | ~88–133 ms, once | 0 |
+  | End of a marked turn | none: background, ~5–10 s for each Haiku call | the offer: ~120–145 for one lesson (about 75 fixed, plus the lesson's own text), plus ~40 of Claude Code's wrapper |
+  | The same batch offered in the next session, if left waiting | ~60 ms (slice 2's offer path) | ~140–145 for one lesson, once |
+
+  `PostToolUseFailure` adds nothing to the context. Lessons reach Claude only through the batch and, once approved, the generated files: one line in `CLAUDE.md`, or one line in a scoped rule file that loads only with its files.
+- **Not verified:**
+  - A real fix branch (`fix/…`) and a real "keeps failing" offer in a headless run: unit- and end-to-end-tested through the hooks only.
+  - `PostToolUseFailure` for a call that PreToolUse denied: the trial showed no new failure recorded after the block, but the guard (`DENIED`) is there either way.
+- **Seen in the trial, for later:** Haiku tends to name the fixed function ("call() must refresh…") even when asked to state the lesson for the whole folder. Claude generalised it correctly in the follow-up session and suggested a rewording.
 - **Not yet:** the README (`./check`), D19's one-time import (slice 1 leftover), and exporting checks as a pre-commit hook / CI check (slice 6).
 
 ## Open questions

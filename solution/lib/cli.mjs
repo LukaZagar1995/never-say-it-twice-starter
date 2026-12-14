@@ -33,6 +33,16 @@ const STALE_NOTE =
   'CLAUDE.md and .claude/rules/never-say-it-twice/ are regenerated and up to date; ' +
   'any copy loaded earlier in this session is out of date. Nothing to edit by hand.';
 
+/** The usage lines at the top of this file, for `nsit help` and `nsit pending help`. */
+const USAGE = (() => {
+  try {
+    const head = fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n');
+    return ['Usage:', ...head.filter((l) => /^\/\/ {3}nsit /.test(l)).map((l) => l.slice(3))].join('\n');
+  } catch {
+    return 'Usage: nsit <add|list|forget|render|where|pending|check|sweep>';
+  }
+})();
+
 function parseArgs(argv) {
   const flags = {};
   const positional = [];
@@ -266,6 +276,7 @@ function cmdPending(root, positional, flags) {
         if (old) console.log(`      replaces [${id}]: ${old.text}`);
       }
       if (d.quote) console.log(`      from: "${d.quote}"`);
+      if (d.lesson) console.log(`      lesson (${d.lesson}) from: ${d.note || d.role}`);
     }
     if (pending.violations.length) {
       console.log(`${pending.violations.length} rule violation(s) recorded on this machine, not in the ledger yet:`);
@@ -340,7 +351,10 @@ function cmdPending(root, positional, flags) {
       try {
         // A rule an earlier draft in this batch already replaced isn't replaced twice.
         const replaces = (d.replaces || []).filter((id) => ledger.rules.find((r) => r.id === id && r.status === 'active'));
-        const rule = addRule(ledger, { ...d, replaces, role: 'user', via: 'capture' }, { git });
+        // Lessons (D18) keep their role (failed-command, bug-fix) and, for a bug, the fix commit and branch as origin.
+        const lesson = d.lesson ? { role: d.role || 'failed-command', via: 'lesson' } : { role: 'user', via: 'capture' };
+        const origin = d.ref && d.ref.commit ? { branch: d.ref.branch || null, commit: d.ref.commit, ticket: d.ref.ticket || git.ticket || null } : git;
+        const rule = addRule(ledger, { ...d, replaces, ...lesson }, { git: origin });
         rule.anchors = recordAnchors(repo, rule);
         saved.push({ draft: d, rule, replaced: replaces.map((id) => ledger.rules.find((r) => r.id === id)) });
       } catch (err) {
@@ -399,7 +413,11 @@ function cmdPending(root, positional, flags) {
     if (failed.length && !saved.length && !chosenV.length && !applied.length) process.exitCode = 1;
     return;
   }
-  throw new Error('Usage: nsit pending <list|approve|discard|repoint|rewrite|expire|keep> [ids]');
+  if (['help', '--help', '-h'].includes(sub) || flags.help) {
+    console.log(USAGE.split('\n').filter((l) => /^Usage|nsit pending/.test(l)).join('\n'));
+    return;
+  }
+  throw new Error('Usage: nsit pending <list|approve|discard|repoint|rewrite|expire|keep> [ids]  (nsit pending help)');
 }
 
 /** What session start checks, run now: expired rules, revisit dates, stale rules. */
@@ -454,8 +472,8 @@ export function main(argv) {
         console.log(`project: ${root}\nledger:  ${ledgerPath(root)}`);
         return;
       default:
-        console.log('Usage: nsit <add|list|forget|render|where|pending|check|sweep>  (see the top of lib/cli.mjs)');
-        process.exitCode = command ? 1 : 0;
+        console.log(USAGE);
+        process.exitCode = !command || ['help', '--help', '-h'].includes(command) ? 0 : 1;
     }
   } catch (err) {
     console.error(err.message);

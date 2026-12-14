@@ -1,5 +1,5 @@
 {
-  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, check them at commit, push, PR and local testing, and at session start expire rules whose end condition is met and flag rules that went stale.",
+  "description": "never-say-it-twice: notice rules said in passing, offer them for approval, check them at commit, push, PR and local testing, at session start expire rules whose end condition is met and flag rules that went stale, and turn failed commands and bug fixes into lessons.",
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session.sh\"", "timeout": 10 }] }
@@ -19,6 +19,18 @@
       {
         "matcher": "mcp__.*([Ss]imulator|[Bb]rowser|[Pp]review|[Cc]hrome|[Pp]laywright|[Pp]uppeteer).*",
         "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/pretool.sh\" tool", "timeout": 20 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/posttool.sh\" ok", "timeout": 10 }]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/posttool.sh\" fail", "timeout": 10 }]
       }
     ],
     "Stop": [

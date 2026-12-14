@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { assertClean } from './redact.mjs';
 
 export const LEDGER_REL = '.claude/never-say-it-twice/ledger.json';
-export const ROLES = ['user', 'claude', 'failed-command', 'review'];
+export const ROLES = ['user', 'claude', 'failed-command', 'bug-fix', 'review'];
 export const STRENGTHS = ['remind', 'block'];
 export const EXPIRY_KINDS = ['revisit', 'branch-merged', 'path-exists', 'path-gone', 'dependency'];
 // Checks a script can run (design D5, D9). A rule with no check is a "prose rule": only the model review at

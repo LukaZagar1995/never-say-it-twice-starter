@@ -10,7 +10,7 @@ import { addViolations, localViolationCounts } from './pending.mjs';
 import {
   parseDiff, fileAsAdded, patternRules, commandRules, proseRules, editTimeRules, patternViolations,
   commandViolations, editAddedLines, classifyCommand, seedFrom, anchorsFor, violationKey, violationReport,
-  testingReport, denyOutput, inScope, isOwnFile,
+  testingReport, denyOutput, inScope, isOwnFile, commandDir, commandRuleApplies,
 } from './checks.mjs';
 import { proseReview } from './review.mjs';
 import { hasPathAnchors, checkAnchors, repointFor, repointRule } from './anchors.mjs';
@@ -265,7 +265,15 @@ export function onBash(input, env = process.env, opts = {}) {
   const ctx = context(input, env);
   if (!ctx) return '';
 
-  const cmdV = commandViolations(commandRules(ctx.ledger), command);
+  // A folder-scoped forbid-command rule (a lesson learned in one package) applies only in its folder.
+  let here = '';
+  try {
+    here = path.relative(fs.realpathSync(ctx.root), fs.realpathSync(ctx.cwd)).split(path.sep).join('/');
+  } catch {
+    here = '';
+  }
+  const where = commandDir(command, here.startsWith('..') ? '' : here);
+  const cmdV = commandViolations(commandRules(ctx.ledger).filter((r) => commandRuleApplies(r, where)), command);
   if (cmdV.length) return deny(ctx, input, cmdV, 'command');
 
   const kind = classifyCommand(command, ctx.seed);

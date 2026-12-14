@@ -156,6 +156,28 @@ export function stripNonCommand(cmd) {
     );
 }
 
+/**
+ * The folder a command runs in, relative to the project root: the hook's cwd (`rel`, '' at the root) moved by a
+ * leading `cd <relative path> &&`. Used to apply a folder-scoped forbid-command rule only in its folder.
+ */
+export function commandDir(command, rel = '') {
+  let dir = rel ? rel.split('/') : [];
+  const m = /^\s*(?:cd|pushd)\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)/.exec(String(command || ''));
+  if (m) {
+    const target = m[1].replace(/^["']|["']$/g, '');
+    if (target.startsWith('/') || target.startsWith('~') || target.includes('$')) return rel;
+    for (const part of target.split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') dir.pop();
+      else dir.push(part);
+    }
+  }
+  return dir.join('/');
+}
+
+/** Does a forbid-command rule apply in this folder? Whole-project rules apply everywhere. */
+export const commandRuleApplies = (rule, dir) => !rule.scope.paths.length || inScope(rule.scope.paths, dir ? `${dir}/_` : '_');
+
 const NSIT_COMMAND = /^\s*nsit\s/;
 
 /** forbid-command violations for a Bash command: [{ rule, command }]. `nsit` itself is never blocked. */
@@ -361,7 +383,8 @@ const basename = (t) => t.replace(/^.*\//, '');
 const unquote = (t) => t.replace(/^["']+|["']+$/g, '');
 
 function tokensOf(segment) {
-  const t = segment.trim().split(/\s+/).map(unquote).filter(Boolean);
+  // Quoted words stay whole: `git -c user.name="A B" commit` is a commit.
+  const t = (segment.trim().match(/(?:[^\s"']+|"(?:[^"\\]|\\.)*"|'[^']*')+/g) || []).map(unquote).filter(Boolean);
   while (t.length && (ENV_ASSIGN.test(t[0]) || PREFIXES.has(t[0]) || /^-/.test(t[0]))) t.shift();
   return t;
 }
