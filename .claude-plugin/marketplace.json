@@ -1,11 +1,11 @@
 {
   "name": "never-say-it-twice",
-  "owner": { "name": "Your name" },
+  "owner": { "name": "LukaZagar1995" },
   "plugins": [
     {
       "name": "never-say-it-twice",
       "source": "./solution",
-      "description": "My entry for the Never say it twice challenge."
+      "description": "Gives Claude a project memory: rules agreed once are kept with who, when and why, loaded only where they apply, and never need saying twice."
     }
   ]
 }
