@@ -7,6 +7,7 @@ import { maskSensitive } from './redact.mjs';
 import { candidateSentences, extractionRequest, parseModelOutput, cleanDrafts } from './capture.mjs';
 import { NESTED_ENV, callModel, claudeArgs } from './model.mjs';
 import { testingPromptReport } from './checkpoint.mjs';
+import { draftLessons, isBugReport, flagBug } from './lessons.mjs';
 import { markTurn, takeTurn, loadPending, addPending, markOffered, rewakeMessage, pendingContext } from './pending.mjs';
 
 export { NESTED_ENV, callModel, claudeArgs };
@@ -27,6 +28,8 @@ export function onPrompt(input, env = process.env) {
   const root = rootFor(input, env);
   const candidates = candidateSentences(input.prompt);
   if (candidates.length) markTurn(dir, input.session_id, { root, prompt: input.prompt, candidates });
+  // "There's a bug", "this broke", "regression": a commit later in this session is treated as the fix (D18).
+  if (isBugReport(input.prompt)) flagBug(dir, input.session_id, root);
 
   const out = [];
   try {
@@ -93,20 +96,34 @@ export function onStop(input, env = process.env, { model = callModel, now = new 
   const prompts = turn.prompts || [];
   const reply = input.last_assistant_message || '';
   // Earlier context, so "don't do that again" can be understood. This turn's prompt and reply come separately.
-  const recent = (input.transcript_path ? recentMessages(input.transcript_path) : [])
+  const transcript = input.transcript_path ? recentMessages(input.transcript_path) : [];
+  const recent = transcript
     .filter((m) => m.text !== reply && !prompts.includes(maskSensitive(m.text).slice(0, 2000)))
     .slice(-4);
-  const request = extractionRequest({
-    rules: activeRules(ledger),
-    recent,
-    prompts,
-    candidates: turn.candidates || [],
-    reply,
-    today: now.toISOString().slice(0, 10),
-  });
-  const answer = model(request, env);
-  if (answer == null) return { code: 0 };
-  const drafts = cleanDrafts(parseModelOutput(answer), { ledger, pending: pending.drafts });
+  const drafts = [];
+  if ((turn.candidates || []).length) {
+    const request = extractionRequest({
+      rules: activeRules(ledger),
+      recent,
+      prompts,
+      candidates: turn.candidates || [],
+      reply,
+      today: now.toISOString().slice(0, 10),
+    });
+    const answer = model(request, env);
+    if (answer != null) drafts.push(...cleanDrafts(parseModelOutput(answer), { ledger, pending: pending.drafts }));
+  }
+  // Lessons from what went wrong this turn (D18): a failed-then-worked pair, a repeat, a bug-fix commit.
+  if ((turn.lessons || []).length) {
+    try {
+      drafts.push(...draftLessons(turn.lessons, {
+        root, sid: input.session_id, dir, ledger, pending: [...pending.drafts, ...drafts], rules: activeRules(ledger),
+        recent: [...transcript].slice(-4), model, env,
+      }));
+    } catch {
+      /* fail open: no lesson this time */
+    }
+  }
   if (!drafts.length) return { code: 0 };
   const added = addPending(dir, root, drafts, { sessionId: input.session_id, now });
   markOffered(dir, root, input.session_id, now);

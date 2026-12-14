@@ -92,6 +92,20 @@ export function markTurn(dir, sessionId, { root, prompt, candidates }) {
   writeJson(p, turn);
 }
 
+/**
+ * Marks this session's current turn for a lesson (design D18): a failed-then-worked pair, a command that keeps
+ * failing, or a bug-fix commit. The Stop hook drafts it in the background, with any captured rules.
+ */
+export function markLesson(dir, sessionId, { root, lesson }) {
+  if (!safeId(sessionId)) return;
+  const p = turnPath(dir, sessionId);
+  const prev = readJson(p);
+  const turn = prev && prev.root === root ? prev : { root, prompts: [], candidates: [] };
+  turn.lessons = [...(turn.lessons || []), lesson].slice(-6);
+  turn.at = new Date().toISOString();
+  writeJson(p, turn);
+}
+
 /** Takes (reads and deletes) the marked turn, so it is processed at most once. Null when the turn wasn't marked. */
 export function takeTurn(dir, sessionId) {
   if (!safeId(sessionId)) return null;
@@ -324,7 +338,7 @@ function violationLines(violations) {
 
 const HOW_TO_OFFER =
   "Offer once: Approve / Review / Don't do anything (AskUserQuestion, else in text). " +
-  'Approve: `nsit pending approve`. Don\'t: `nsit pending discard`. Review: approve-rules skill.';
+  'Approve: `nsit pending approve [ids]`. Don\'t: `nsit pending discard [ids]` (no ids: all). Review: approve-rules skill.';
 const HOW_TO_CHOOSE = 'One item: `nsit pending repoint|rewrite|expire|keep <id>`.';
 
 const clipText = (s, n) => (s.length > n ? s.slice(0, n - 1) + '…' : s);
@@ -364,9 +378,22 @@ function capped(lines, max) {
   return out;
 }
 
-function batchLines(drafts, violations, draftsHeader, { stale = [], revisits = [] } = {}, caps = FULL) {
+/** A lesson in one line (D18): the rule, then what went wrong. "Keeps failing" asks whether to keep a rule at all. */
+const lessonLine = (d, n = 90) => {
+  const where = d.scope.paths.length ? ` (in ${d.scope.paths.join(', ')})` : '';
+  const from = d.note ? ` (from: ${clipText(d.note, n)})` : '';
+  return d.lesson === 'keeps-failing'
+    ? `- This keeps failing${from}: want a rule for it? Draft: ${d.text}${where} [${d.pid}]`
+    : `- ${d.text}${where}${d.check && d.check.kind === 'forbid-command' ? ' (blocks the failed command)' : ''}${from} [${d.pid}]`;
+};
+const LESSONS_HEADER = 'never-say-it-twice drafted lesson(s) from what went wrong. Not saved; follow them this session only until approved:';
+
+function batchLines(allDrafts, violations, draftsHeader, { stale = [], revisits = [] } = {}, caps = FULL) {
   const lines = [];
-  if (drafts.length) lines.push(draftsHeader, ...capped(drafts.map(draftLine), Math.max(caps.items, 5)));
+  const drafts = allDrafts.filter((d) => !d.lesson);
+  const lessons = allDrafts.filter((d) => d.lesson);
+  if (drafts.length) lines.push(draftsHeader.replace('{n}', drafts.length), ...capped(drafts.map(draftLine), Math.max(caps.items, 5)));
+  if (lessons.length) lines.push(LESSONS_HEADER, ...capped(lessons.map((d) => lessonLine(d, caps.clip + 30)), Math.max(caps.items, 3)));
   if (violations.length) {
     lines.push("Rule violations recorded on this machine. Approve writes them into the ledger history; Don't keeps them on this machine only, still counted:", ...capped(violationLines(violations), caps.items));
   }
@@ -384,7 +411,7 @@ export function rewakeMessage(drafts, violations = [], items = {}) {
     ...batchLines(
       drafts,
       violations,
-      `never-say-it-twice noted ${drafts.length} rule(s) the user stated. Not saved; follow them this session only until approved:`,
+      'never-say-it-twice noted {n} rule(s) the user stated. Not saved; follow them this session only until approved:',
       items
     ),
     howTo(items),
@@ -399,7 +426,7 @@ export function pendingContext(drafts, violations = [], items = {}, caps = FULL)
     ...batchLines(
       drafts,
       violations,
-      `never-say-it-twice: ${drafts.length} captured rule(s) await approval. Not saved; follow them this session only:`,
+      'never-say-it-twice: {n} captured rule(s) await approval. Not saved; follow them this session only:',
       items,
       caps
     ),

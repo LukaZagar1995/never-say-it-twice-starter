@@ -6,9 +6,10 @@ allowed-tools: Bash(nsit:*)
 
 # Offer captured rules for approval
 
-The batch can hold two kinds of item:
+The batch can hold these kinds of item:
 
 - **Captured rules** (`p1`, `p2`…): what looked like project rules in what the user said. Written nowhere, and followed in this session only until the user approves them.
+- **Lessons** (also `p1`, `p2`…, shown with `lesson (…) from:`): drafted from what went wrong. A `failed-command` lesson comes from a command that failed while another one for the same job worked; its check blocks the failed command once approved. A `keeps-failing` one asks whether a command that failed twice with no fix found deserves a rule at all. A `bug-fix` lesson comes from a fix commit, is scoped to the files it touched, and names the commit. They are reviewed like captured rules.
 - **Recorded violations** (`v1`, `v2`…): times a checkpoint blocked a rule. They already count on this machine (a broken rule is checked at edit time from then on); Approve writes them into the committed ledger's history, so the team sees them too.
 - **Stale rules** (`s1`, `s2`…): rules that name a file, folder, identifier or script that moved or went away. The user picks **repoint** (same rule, new place: suggested by git when it saw the move), **rewrite** (a new text; sometimes drafted in the background) or **expire**. Approve applies the suggestion when there is one.
 - **Rules to revisit** (`d1`, `d2`…): a rule's revisit date came. Still valid? **keep** / **change** / **expire**. Approve keeps it.
